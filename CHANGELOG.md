@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.7.0
+
+- Timer sensors are now anchored to the time SmartHQ says each reading was valid (`lastStateTime`) and count down locally, instead of freezing at the value loaded at startup. Idle timers report unknown instead of `0`.
+- New timestamp sensors: **Next Feed**, **Crock Full At**, **Goal Reached At**, and **Next Goal** (the next date/time of the weekly goal).
+- Sidekick service state is re-read over REST every 10 minutes, because the cloud does not push timer progress over the WebSocket.
+- Starter Status, Starter Mode, and Goal Day are enum sensors with readable names ("In progress", "Auto goal", "Friday"). The underlying state for "in progress" changes from `in.progress` to `in_progress`; update any automations that compared against the old value. The original token is kept in the `raw_value` attribute.
+- Removed the duplicate "Mode" sensor that showed the temperature unit (use the Temperature Unit select).
+- **Entity cleanup** (replaced entities are removed from the registry automatically):
+  - Goal Day, Goal Hour, Goal Minute and Goal Schedule are replaced by the single **Next Goal** timestamp.
+  - Flour/Water/Starter Ratio, Flour/Water/Starter Amount and Feeding Frequency are replaced by **Feeding Recipe**, a readable summary for the active mode ("Auto goal, 450 g", "1:5:5 starter:flour:water, every 12 h", "45 g starter, 225 g flour, 225 g water, every 12 h") with the numbers as attributes. The cloud only sends the fields the current mode uses, so separate sensors were mostly unavailable.
+  - The "Until Next Feed" / "Until Crock Full" / "Since Done" countdowns are disabled by default; the timestamp sensors are the primary entities.
+  - RSSI is now **Signal Strength**, a diagnostic sensor disabled by default.
+  - Ambient Temperature drops the "(°F)" suffix and uses the temperature device class, so it graphs and converts like other temperature sensors.
+  - Alert binary sensors come from the alert types the Sidekick advertises (for example "Alert: Crock Full") instead of seven generic appliance alerts (contractor mode, enhanced features, OTA) that never fire on a Sidekick. Event alerts are no longer marked as problems.
+  - Names no longer repeat the device name ("Sourdough Sidekick Sourdough Sidekick Crock Full" becomes "Crock Full notification"); the offset select is **Temperature Offset** under Configuration.
+- Packaging: removed upstream test files, an unused constants module, and duplicate icons from the installed folder; synced translations; quieter settings logging.
+
 ## 1.6.1
 
 - Climate and water heater entities use the `native_` temperature properties introduced in Home Assistant 2026.11, removing the deprecation warnings ahead of the 2027.11 removal.

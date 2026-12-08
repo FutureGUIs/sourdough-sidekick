@@ -40,12 +40,25 @@ class TestSourdoughReadings(unittest.TestCase):
                 self.assertIsNone(model.field_value(FIELDS['goalAmount'], {'goalAmount': value}))
 
     def test_enum_prefix_removed_without_losing_words(self):
-        self.assertEqual(model.field_value(FIELDS['state'], {'state': 'cloud.smarthq.type.runstatus.in.progress'}), 'in.progress')
+        self.assertEqual(model.field_value(FIELDS['state'], {'state': 'cloud.smarthq.type.runstatus.in.progress'}), 'in_progress')
         self.assertEqual(model.field_value(FIELDS['mode'], {'mode': 'cloud.smarthq.type.mode.ratio'}), 'ratio')
         self.assertEqual(model.field_value(FIELDS['goalDay'], {'goalDay': 'cloud.smarthq.type.weekday.sunday'}), 'sunday')
 
     def test_unknown_enum_is_preserved(self):
-        self.assertEqual(model.field_value(FIELDS['mode'], {'mode': 'future-mode'}), 'future-mode')
+        self.assertEqual(model.field_value(FIELDS['mode'], {'mode': 'future-mode'}), 'future_mode')
+
+    def test_enum_states_are_translation_safe(self):
+        for field in ('state', 'mode', 'goalDay'):
+            for option in FIELDS[field].options:
+                with self.subTest(option=option):
+                    self.assertRegex(option, r'^[a-z0-9_]+$')
+        self.assertIn('in_progress', FIELDS['state'].options)
+        self.assertIn('complete', FIELDS['state'].options)  # blueprint trigger
+
+    def test_enum_options_include_unrecognised_current_value(self):
+        self.assertEqual(model.field_options(FIELDS['mode'], 'future_mode')[-1], 'future_mode')
+        self.assertEqual(model.field_options(FIELDS['mode'], 'auto'), list(FIELDS['mode'].options))
+        self.assertIsNone(model.field_options(FIELDS['goalAmount'], 5))
 
     def test_bad_enum_is_unknown(self):
         for value in [None, '', 0, False]:
@@ -89,3 +102,42 @@ class TestSourdoughReadings(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestFeedingRecipe(unittest.TestCase):
+    GRAMS = {'weightUnits': 'cloud.smarthq.type.weightunits.grams', 'timeUnits': 'cloud.smarthq.type.timeunits.minutes'}
+
+    def test_auto_mode_live_payload(self):
+        state = {'goalTimeMinutes': 0, 'mode': 'cloud.smarthq.type.mode.auto', 'goalAmount': 450, 'goalTimeHours': 12,
+                 'feedingFrequency': 0, 'state': 'cloud.smarthq.type.runstatus.in.progress',
+                 'goalDay': 'cloud.smarthq.type.weekday.friday', 'starterMass': 45}
+        summary, attrs = model.feeding_recipe(state, self.GRAMS)
+        self.assertEqual(summary, 'Auto goal, 450 g')
+        self.assertNotIn('feeding_interval_minutes', attrs)  # 0 is "no fixed interval", not a value
+        self.assertEqual(attrs['starter_amount'], 45)
+
+    def test_ratio_mode(self):
+        state = {'mode': 'cloud.smarthq.type.mode.ratio', 'starterRatio': 1, 'flourRatio': 5, 'waterRatio': 5, 'feedingFrequency': 720}
+        summary, attrs = model.feeding_recipe(state, self.GRAMS)
+        self.assertEqual(summary, '1:5:5 starter:flour:water, every 12 h')
+        self.assertEqual((attrs['flour_ratio'], attrs['feeding_interval_minutes']), (5, 720))
+
+    def test_custom_mode(self):
+        state = {'mode': 'cloud.smarthq.type.mode.custom', 'starterMass': 45, 'flourMass': 225, 'waterMass': 225, 'feedingFrequency': 90}
+        self.assertEqual(model.feeding_recipe(state, self.GRAMS)[0], '45 g starter, 225 g flour, 225 g water, every 90 min')
+
+    def test_hours_time_unit(self):
+        state = {'mode': 'cloud.smarthq.type.mode.ratio', 'starterRatio': 1, 'flourRatio': 2, 'waterRatio': 2, 'feedingFrequency': 8}
+        cfg = {**self.GRAMS, 'timeUnits': 'cloud.smarthq.type.timeunits.hours'}
+        self.assertEqual(model.feeding_recipe(state, cfg)[1]['feeding_interval_minutes'], 480)
+
+    def test_incomplete_or_unknown_mode_is_unknown(self):
+        self.assertIsNone(model.feeding_recipe({'mode': 'cloud.smarthq.type.mode.ratio', 'starterRatio': 1}, self.GRAMS)[0])
+        self.assertIsNone(model.feeding_recipe({'mode': 'cloud.smarthq.type.mode.mystery'}, self.GRAMS)[0])
+        self.assertIsNone(model.feeding_recipe({}, self.GRAMS)[0])
+
+    def test_entity_split(self):
+        self.assertEqual(set(model.ENTITY_FIELD_KEYS), {'state', 'mode', 'goalAmount'})
+        self.assertIn('sourdough_goal_schedule', model.RETIRED_UID_SUFFIXES)
+        self.assertIn('sourdough_flour', model.RETIRED_UID_SUFFIXES)
+        self.assertNotIn('sourdough_state', model.RETIRED_UID_SUFFIXES)

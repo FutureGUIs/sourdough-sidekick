@@ -621,19 +621,6 @@ class SmartHQApi:
         """Alias for async_set_setting - update a boolean setting."""
         return await self.async_set_setting(device_id, setting_id, enabled)
     
-    async def async_get_device_item(self, device_id: str) -> dict:
-        """
-        GET /v2/device/{device_id}
-        Get device meta + services[] + each service.state entirely.
-        """
-        url = f"{DEVICES_URL}/{device_id}"
-        try:
-            data = await self._request_json("GET", url)
-        except SmartHQError as e:
-            _LOGGER.warning("device item failed for %s: %s", device_id, e)
-            return {}
-        return data if isinstance(data, dict) else {}
-        
     # Single device snapshot: contains services array and each service.state
     async def async_get_device_item(self, device_id: str) -> dict:
         url = f"{DEVICES_URL}/{device_id}"

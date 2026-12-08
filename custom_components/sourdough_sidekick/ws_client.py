@@ -9,10 +9,12 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 
 from .api import SmartHQApi
 from .dispatcher import SIGNAL_DEVICE_UPDATED
 from .service_registry import POWER_USAGE_SERVICE, THERMOSTAT_SERVICE
+from .sidekick import STATE_TIME_KEY
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1374,7 +1376,7 @@ class SmartHQWebsocket:
 
         # Handle settings update
         if kind == "device#setting" or "setting" in kind.lower():
-            _LOGGER.warning("[SETTING_RECV] Received settings message! kind=%s, payload=%s", kind, json.dumps(payload, indent=2))
+            _LOGGER.debug("[SETTING_RECV] kind=%s, payload=%s", kind, json.dumps(payload, indent=2))
             body = payload.get("body") or payload.get("item") or payload
             setting_id = body.get("id") or body.get("ruleId") or body.get("settingId")
             
@@ -1426,6 +1428,13 @@ class SmartHQWebsocket:
                 state["domainType"] = dom
                 if "serviceDeviceType" in item:
                     state["serviceDeviceType"] = item["serviceDeviceType"]
+                # Anchor for cycle timers: when this reading was valid. Only
+                # re-anchor when the push carries the reading itself, so a
+                # partial update cannot shift an older secondsRemaining.
+                if item.get("lastStateTime"):
+                    state[STATE_TIME_KEY] = item["lastStateTime"]
+                elif "secondsRemaining" in state:
+                    state[STATE_TIME_KEY] = dt_util.utcnow().isoformat()
                 
                 svc_states[sid] = state
                 if stype and dom:
@@ -1444,6 +1453,13 @@ class SmartHQWebsocket:
                 state["domainType"] = dom
                 if "serviceDeviceType" in item:
                     state["serviceDeviceType"] = item["serviceDeviceType"]
+                # Anchor for cycle timers: when this reading was valid. Only
+                # re-anchor when the push carries the reading itself, so a
+                # partial update cannot shift an older secondsRemaining.
+                if item.get("lastStateTime"):
+                    state[STATE_TIME_KEY] = item["lastStateTime"]
+                elif "secondsRemaining" in state:
+                    state[STATE_TIME_KEY] = dt_util.utcnow().isoformat()
                 
                 svc_states[sid] = state
                 if stype and dom:

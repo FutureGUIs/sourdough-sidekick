@@ -12,14 +12,15 @@ class TestDashboard(unittest.TestCase):
 
     def test_real_ids_modes_settings_and_firmware(self):
         states = [self.state('sensor.renamed_status', 'state'), self.state('sensor.renamed_mode', 'mode'),
-                  self.state('sensor.my_goal', 'goal_schedule'), self.state('sensor.flour', 'flourRatio'),
-                  self.state('sensor.water', 'waterMass'), self.state('select.brightness', 'display_brightness'),
+                  self.state('sensor.my_goal', 'next_goal'), self.state('sensor.recipe', 'feeding_recipe'),
+                  self.state('select.brightness', 'display_brightness'),
                   self.state('select.sound', 'tone_volume'), self.state('update.wifi', 'firmware'),
                   self.state('update.device', 'firmware'), self.state('sensor.other', 'state', 'other-device')]
         dashboard = module.make_dashboard(states, 'my-device')
         cards = dashboard['views'][0]['cards']
         conditions = [card['conditions'][0] for card in cards if card['type'] == 'conditional']
-        self.assertEqual({c['state'] for c in conditions}, {'auto', 'ratio', 'custom'})
+        self.assertEqual({c['state'] for c in conditions}, {'auto'})
+        self.assertIn('sensor.recipe', next(c for c in cards if c.get('title') == 'Starter')['entities'])
         self.assertTrue(all(c['entity'] == 'sensor.renamed_mode' for c in conditions))
         self.assertEqual(next(c for c in cards if c.get('title') == 'Settings')['entities'], ['select.sound', 'select.brightness'])
         self.assertEqual(next(c for c in cards if c.get('title') == 'Firmware')['entities'], ['update.wifi', 'update.device'])

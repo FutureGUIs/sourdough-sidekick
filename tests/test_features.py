@@ -84,6 +84,66 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(helpers.timer_label('cloud.smarthq.domain.full', 'secondsRemaining'), 'Until Crock Full')
         self.assertEqual(helpers.timer_label('cloud.smarthq.domain.complete', 'secondsRemaining'), 'Since Done')
 
+    def test_timer_anchored_to_state_time(self):
+        from datetime import datetime, timezone, timedelta
+        now = datetime(2026, 12, 8, 18, 0, tzinfo=timezone.utc)
+        st = {'secondsRemaining': 3600, 'active': True, '_state_time': '2026-12-08T17:30:00.000Z'}
+        self.assertEqual(helpers.timer_target('cloud.smarthq.domain.feed', st, now), datetime(2026, 12, 8, 18, 30, tzinfo=timezone.utc))
+        self.assertEqual(helpers.timer_seconds_now('cloud.smarthq.domain.feed', st, now), 1800)
+        # Past target clamps to zero rather than going negative.
+        self.assertEqual(helpers.timer_seconds_now('cloud.smarthq.domain.feed', st, now + timedelta(hours=2)), 0)
+
+    def test_complete_timer_counts_up_from_goal(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 1, 18, 44, 59, tzinfo=timezone.utc)
+        st = {'secondsRemaining': 21480, 'active': True, '_state_time': '2026-12-01T18:44:59Z'}
+        self.assertEqual(helpers.timer_target('cloud.smarthq.domain.complete', st, now), datetime(2026, 12, 1, 12, 46, 59, tzinfo=timezone.utc))
+        later = datetime(2026, 12, 2, 0, 46, 59, tzinfo=timezone.utc)
+        self.assertEqual(helpers.timer_seconds_now('cloud.smarthq.domain.complete', st, later), 12 * 3600)
+
+    def test_inactive_timer_is_unknown_not_zero(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        for st in [{'secondsRemaining': 0, 'active': False}, {'secondsRemaining': 500, 'active': False},
+                   {'secondsRemaining': 0}, {}, {'secondsRemaining': True, 'active': True}, {'secondsRemaining': -5, 'active': True}]:
+            with self.subTest(st=st):
+                self.assertIsNone(helpers.timer_target('cloud.smarthq.domain.feed', st, now))
+                self.assertIsNone(helpers.timer_seconds_now('cloud.smarthq.domain.feed', st, now))
+
+    def test_timer_without_anchor_uses_now(self):
+        from datetime import datetime, timezone, timedelta
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        self.assertEqual(helpers.timer_target('cloud.smarthq.domain.full', {'secondsRemaining': 60}, now), now + timedelta(seconds=60))
+
+    def test_next_goal(self):
+        from datetime import datetime, timedelta, timezone
+        est = timezone(timedelta(hours=-5))
+        goal = {'goalDay': 'cloud.smarthq.type.weekday.friday', 'goalTimeHours': 12, 'goalTimeMinutes': 0}
+        tue = datetime(2026, 12, 8, 13, 44, tzinfo=est)
+        self.assertEqual(helpers.next_goal(goal, tue), datetime(2026, 12, 11, 12, 0, tzinfo=est))
+        fri_after = datetime(2026, 12, 11, 12, 30, tzinfo=est)
+        self.assertEqual(helpers.next_goal(goal, fri_after), datetime(2026, 12, 18, 12, 0, tzinfo=est))
+        fri_before = datetime(2026, 12, 11, 9, 0, tzinfo=est)
+        self.assertEqual(helpers.next_goal(goal, fri_before), datetime(2026, 12, 11, 12, 0, tzinfo=est))
+        self.assertIsNone(helpers.next_goal({}, tue))
+        self.assertIsNone(helpers.next_goal(goal, datetime(2026, 12, 8)))  # naive
+
+    def test_service_state_from_item_keeps_anchor_and_metadata(self):
+        svc = {'serviceId': 'x', 'serviceType': 'cloud.smarthq.service.cycletimer', 'domainType': 'cloud.smarthq.domain.feed',
+               'serviceDeviceType': 'cloud.smarthq.device.sourdoughstarter', 'lastStateTime': '2026-12-08T02:04:03.291Z',
+               'state': {'secondsRemaining': 100, 'active': True}}
+        st = helpers.service_state_from_item(svc)
+        self.assertEqual(st['_state_time'], '2026-12-08T02:04:03.291Z')
+        self.assertEqual(st['domainType'], 'cloud.smarthq.domain.feed')
+        self.assertEqual(st['secondsRemaining'], 100)
+        self.assertNotIn('_state_time', helpers.service_state_from_item({**svc, 'lastStateTime': 'garbage'}))
+
+    def test_timer_target_labels(self):
+        self.assertEqual(helpers.timer_target_label('cloud.smarthq.domain.feed'), 'Next Feed')
+        self.assertEqual(helpers.timer_target_label('cloud.smarthq.domain.full'), 'Crock Full At')
+        self.assertEqual(helpers.timer_target_label('cloud.smarthq.domain.complete'), 'Goal Reached At')
+        self.assertIsNone(helpers.timer_target_label('cloud.smarthq.domain.other'))
+
     def test_upgrade_allowed_only_when_idle_and_enabled(self):
         item, service = fixture()
         self.assertIsNone(helpers.firmware_install_error(service, item))

@@ -15,6 +15,7 @@ from homeassistant.helpers.entity import EntityCategory
 
 from .const import DOMAIN
 from .sourdough import is_crock_presence, crock_present
+from .sidekick import is_sidekick
 from .dispatcher import SIGNAL_DEVICE_UPDATED
 from .service_registry import (
     FIRMWARE_SERVICE,
@@ -176,6 +177,47 @@ def _known_devices(hass: HomeAssistant, entry: ConfigEntry) -> List[str]:
     return list(_store(hass, entry).keys())
 
 
+def _device_item(hass: HomeAssistant, entry: ConfigEntry, did: str) -> Dict[str, Any]:
+    coord = (hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}).get("coordinator")
+    return ((coord.data or {}).get(did) or {}).get("item") or {} if coord else {}
+
+
+def _preregistered_alerts(hass: HomeAssistant, entry: ConfigEntry, did: str) -> Iterable[str]:
+    """Alerts to create before any is received.
+
+    A Sidekick advertises its own alertTypes; the generic COMMON_ALERTS
+    (contractor mode, enhanced features, OTA) belong to other appliances.
+    """
+    item = _device_item(hass, entry, did)
+    if is_sidekick(item):
+        return [t for t in item.get("alertTypes") or [] if isinstance(t, str) and t.startswith("cloud.smarthq.alert.")]
+    return COMMON_ALERTS
+
+
+def alert_name(token: str) -> str:
+    """cloud.smarthq.alert.crock.full -> Crock Full (no duplicate 'Disabled' names)."""
+    tail = token.removeprefix("cloud.smarthq.alert.")
+    return " ".join(part.replace("_", " ").title() for part in tail.split("."))
+
+
+def _remove_foreign_alerts(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove pre-registered appliance alerts a Sidekick never advertises."""
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+    foreign: set[str] = set()
+    for did in _known_devices(hass, entry):
+        item = _device_item(hass, entry, did)
+        if not is_sidekick(item):
+            continue
+        keep = set(_preregistered_alerts(hass, entry, did)) | set(_iter_alert_tokens(hass, entry, did))
+        foreign.update(f"{DOMAIN}:{did}:alert:{t}" for t in COMMON_ALERTS if t not in keep)
+    for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if reg_entry.domain == "binary_sensor" and reg_entry.unique_id in foreign:
+            _LOGGER.info("Removing non-Sidekick alert entity %s", reg_entry.entity_id)
+            registry.async_remove(reg_entry.entity_id)
+
+
 def _iter_alert_tokens(hass: HomeAssistant, entry: ConfigEntry, did: str) -> Iterable[str]:
     alerts = (_store(hass, entry).get(did) or {}).get("alerts") or {}
     for token in alerts.keys():
@@ -223,12 +265,14 @@ async def async_setup_entry(
     #    startup — before any WS alert message is received — so automations
     #    can reference them reliably.
     for did in _known_devices(hass, entry):
-        for token in COMMON_ALERTS:
+        for token in _preregistered_alerts(hass, entry, did):
             uid = f"{DOMAIN}:{did}:alert:{token}"
             if uid in created:
                 continue
             created.add(uid)
             entities.append(SmartHQAlertBinarySensor(hass, entry, did, token))
+
+    _remove_foreign_alerts(hass, entry)
 
     # 2) Also register any device-specific alerts already in the WS store
     #    (e.g. alerts received before this setup_entry call, or non-common ones).
@@ -423,18 +467,26 @@ async def async_setup_entry(
         )
 
 
+_PROBLEM_ALERT_WORDS = ("error", "fault", "fail", "critical", "leak", "power", "removed", "disabled")
+
+
 class SmartHQAlertBinarySensor(BinarySensorEntity):
     _attr_should_poll = False
-    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+    _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def device_class(self):
+        # "Crock Full" / "Mode Complete" are events, not problems.
+        token = self._token.lower()
+        return BinarySensorDeviceClass.PROBLEM if any(w in token for w in _PROBLEM_ALERT_WORDS) else None
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, device_id: str, token: str) -> None:
         self.hass = hass
         self._entry = entry
         self._device_id = device_id
         self._token = token
-        nice = token.split(".")[-1].replace("_", " ").title()
-        self._attr_name = f"Alert: {nice}"
+        self._attr_name = f"Alert: {alert_name(token)}"
         self._attr_unique_id = f"{DOMAIN}:{device_id}:alert:{token}"
 
     def _get_alert(self) -> dict:

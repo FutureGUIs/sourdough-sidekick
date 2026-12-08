@@ -1,5 +1,6 @@
 """Pure helpers for capability-driven Sidekick features."""
-from datetime import time
+from datetime import datetime, time, timedelta, timezone
+from math import isfinite
 
 SOURDOUGH = 'cloud.smarthq.service.sourdoughstarter.v1'
 FIRMWARE = 'cloud.smarthq.service.firmware.v1'
@@ -26,7 +27,7 @@ def setting_label(domain, config=None):
 def goal_schedule(state):
     """The API gives a weekday, not a calendar date: do not invent a date."""
     day = state.get('goalDay', '').removeprefix('cloud.smarthq.type.weekday.') if isinstance(state.get('goalDay'), str) else ''
-    if day not in ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'):
+    if day not in WEEKDAYS:
         return None
     hour, minute = state.get('goalTimeHours'), state.get('goalTimeMinutes')
     for value in (hour, minute):
@@ -39,6 +40,112 @@ def goal_schedule(state):
     except ValueError:
         return None
     return f'{day.title()} {clock:%H:%M}'
+
+
+WEEKDAYS = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday')
+
+# Store key holding when a service state was valid (SmartHQ lastStateTime,
+# or the time a push arrived). Cycle timers report seconds relative to it.
+STATE_TIME_KEY = '_state_time'
+
+
+def parse_time(value):
+    """Parse an ISO-8601 timestamp into an aware UTC datetime, or None."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _timer_seconds(state):
+    value = state.get('secondsRemaining')
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def timer_running(state):
+    """A timer counts only while active; a missing flag falls back to a positive value."""
+    seconds = _timer_seconds(state)
+    if seconds is None:
+        return False
+    active = state.get('active')
+    if active is None:
+        return seconds > 0
+    return active is True
+
+
+def timer_target(domain, state, now):
+    """Absolute time the timer points at.
+
+    feed/full count down to a future moment; complete counts up from the
+    moment the goal was reached. The reading is anchored to the time the
+    cloud says the state was valid, not to when Home Assistant read it.
+    """
+    if not timer_running(state):
+        return None
+    seconds = _timer_seconds(state)
+    anchor = parse_time(state.get(STATE_TIME_KEY)) or parse_time(now)
+    if anchor is None:
+        return None
+    if domain.endswith('.complete'):
+        return anchor - timedelta(seconds=seconds)
+    if seconds <= 0:
+        return None
+    return anchor + timedelta(seconds=seconds)
+
+
+def timer_seconds_now(domain, state, now):
+    """Live seconds remaining (or elapsed, for complete) at `now`."""
+    target = timer_target(domain, state, now)
+    if target is None:
+        return None
+    now = parse_time(now)
+    delta = (now - target) if domain.endswith('.complete') else (target - now)
+    return max(0, int(delta.total_seconds()))
+
+
+def next_goal(state, now):
+    """Next occurrence of the goal weekday/time at or after `now` (in now's timezone)."""
+    if goal_schedule(state) is None or not isinstance(now, datetime) or now.tzinfo is None:
+        return None
+    day = WEEKDAYS.index(state['goalDay'].removeprefix('cloud.smarthq.type.weekday.'))
+    candidate = now.replace(hour=int(state['goalTimeHours']), minute=int(state['goalTimeMinutes']), second=0, microsecond=0)
+    candidate += timedelta(days=(day - now.weekday()) % 7)
+    if candidate <= now:
+        candidate += timedelta(days=7)
+    return candidate
+
+
+def service_state_from_item(svc):
+    """Flatten a REST/WS service item into the store's state dict.
+
+    Keeps the metadata used to send commands and records lastStateTime so
+    timer readings can be anchored to when they were valid.
+    """
+    state = svc.get('state')
+    full = dict(state) if isinstance(state, dict) else {}
+    full['serviceType'] = str(svc.get('serviceType') or '')
+    full['domainType'] = str(svc.get('domainType') or '')
+    for key in ('serviceDeviceType', 'label', 'name', 'config'):
+        if key in svc:
+            full[key] = svc[key]
+    if parse_time(svc.get('lastStateTime')) is not None:
+        full[STATE_TIME_KEY] = svc['lastStateTime']
+    return full
+
+
+def timer_target_label(domain):
+    tail = domain.removeprefix('cloud.smarthq.domain.')
+    return {'feed': 'Next Feed', 'full': 'Crock Full At', 'complete': 'Goal Reached At'}.get(tail)
 
 
 def timer_label(domain, key):

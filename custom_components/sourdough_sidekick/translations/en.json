@@ -12,7 +12,8 @@
       }
     },
     "abort": {
-      "single_instance_allowed": "Only a single instance is allowed."
+      "single_instance_allowed": "This integration can only be added once.",
+      "reauth_successful": "Re-authentication was successful."
     }
   },
   "options": {
@@ -89,6 +90,43 @@
       },
       "aqi": {
         "name": "AQI"
+      },
+      "starter_status": {
+        "name": "Starter Status",
+        "state": {
+          "off": "Off",
+          "idle": "Idle",
+          "standby": "Standby",
+          "stopped": "Stopped",
+          "feeding": "Feeding",
+          "in_progress": "In progress",
+          "paused": "Paused",
+          "delayed": "Delayed",
+          "complete": "Ready",
+          "ready": "Ready",
+          "error": "Error"
+        }
+      },
+      "starter_mode": {
+        "name": "Starter Mode",
+        "state": {
+          "auto": "Auto goal",
+          "ratio": "By ratio",
+          "custom": "Custom feeding",
+          "off": "Off"
+        }
+      },
+      "goal_day": {
+        "name": "Goal Day",
+        "state": {
+          "monday": "Monday",
+          "tuesday": "Tuesday",
+          "wednesday": "Wednesday",
+          "thursday": "Thursday",
+          "friday": "Friday",
+          "saturday": "Saturday",
+          "sunday": "Sunday"
+        }
       }
     }
   }
