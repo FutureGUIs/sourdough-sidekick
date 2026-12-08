@@ -110,10 +110,32 @@ class TestFeatures(unittest.TestCase):
                 self.assertIsNone(helpers.timer_target('cloud.smarthq.domain.feed', st, now))
                 self.assertIsNone(helpers.timer_seconds_now('cloud.smarthq.domain.feed', st, now))
 
-    def test_timer_without_anchor_uses_now(self):
-        from datetime import datetime, timezone, timedelta
+    def test_timer_without_anchor_is_unknown(self):
+        # The live complete timer reads a static 21480 with no lastStateTime;
+        # anchoring it to "now" made Goal Reached At drift on every refresh.
+        from datetime import datetime, timezone
         now = datetime(2026, 12, 8, tzinfo=timezone.utc)
-        self.assertEqual(helpers.timer_target('cloud.smarthq.domain.full', {'secondsRemaining': 60}, now), now + timedelta(seconds=60))
+        for domain in ('cloud.smarthq.domain.full', 'cloud.smarthq.domain.complete'):
+            st = {'secondsRemaining': 21480, 'active': True}
+            self.assertIsNone(helpers.timer_target(domain, st, now))
+            self.assertIsNone(helpers.timer_seconds_now(domain, st, now))
+
+    def test_feed_finished_transitions(self):
+        # Live sequence from Dec 7: five feeding pulses, then in progress.
+        seq = [None, 'off', 'feeding', 'off', 'feeding', 'off', 'feeding', 'in_progress']
+        finished = [helpers.feed_finished(a, b) for a, b in zip(seq, seq[1:])]
+        self.assertEqual(finished, [False, False, True, False, True, False, True])
+        self.assertFalse(helpers.feed_finished('feeding', None))  # unavailable is not a finished feed
+        self.assertFalse(helpers.feed_finished('feeding', 'feeding'))
+
+    def test_estimate_next_feed(self):
+        from datetime import datetime, timezone
+        last = '2026-12-08T02:04:03+00:00'
+        self.assertEqual(helpers.estimate_next_feed('auto', 'in_progress', last), datetime(2026, 12, 9, 2, 4, 3, tzinfo=timezone.utc))
+        self.assertIsNotNone(helpers.estimate_next_feed('auto', 'feeding', last))
+        for mode, status, lf in [('ratio', 'in_progress', last), ('auto', 'complete', last), ('auto', 'off', last), ('auto', 'in_progress', None)]:
+            with self.subTest(mode=mode, status=status, lf=lf):
+                self.assertIsNone(helpers.estimate_next_feed(mode, status, lf))
 
     def test_next_goal(self):
         from datetime import datetime, timedelta, timezone

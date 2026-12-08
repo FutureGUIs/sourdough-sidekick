@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorEntity,
     SensorDeviceClass,
     SensorEntityDescription,
@@ -24,7 +25,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 from datetime import timedelta
@@ -35,7 +36,10 @@ _LOGGER = logging.getLogger(__name__)
 
 from .const import DOMAIN, MANUFACTURER, DEFAULT_NAME, sdev_prefix, OPTION_SHOW_ALT_TEMPS
 from .sidekick import (
+    estimate_next_feed,
+    feed_finished,
     is_sidekick,
+    parse_time,
     next_goal,
     timer_label,
     timer_running,
@@ -1702,6 +1706,90 @@ class SmartHQSidekickTimestampSensor(SmartHQServiceSensor):
         return {"sidekick_device_id": self._device_id, "sidekick_role": self._sidekick_role}
 
 
+# Device-store key for the last observed feeding (ISO-8601 UTC).
+LAST_FEED_KEY = "last_feed"
+_STATUS_FIELD = next(f for f in SOURDOUGH_FIELDS if f.key == "state")
+_MODE_FIELD = next(f for f in SOURDOUGH_FIELDS if f.key == "mode")
+
+
+def _sidekick_main_state(hass, entry, device_id) -> dict:
+    services = (_snapshot_for(hass, entry, device_id).get("services") or {}).values()
+    return next((st for st in services if st.get("serviceType") == SOURDOUGHSTARTER_SERVICE), {})
+
+
+class SmartHQLastFeedSensor(SmartHQServiceSensor, RestoreSensor):
+    """When the Sidekick last finished feeding, seen as the status leaving "feeding".
+
+    Auto mode does not report its feeding schedule, so this is observed from
+    status changes and restored across restarts.
+    """
+
+    _prev_status = None
+
+    def _dev(self) -> dict:
+        return _store(self.hass, self._entry).setdefault(self._device_id, {})
+
+    async def async_added_to_hass(self) -> None:
+        last = await self.async_get_last_sensor_data()
+        restored = parse_time(last.native_value) if last else None
+        if restored is not None and not self._dev().get(LAST_FEED_KEY):
+            self._dev()[LAST_FEED_KEY] = restored.isoformat()
+        self._prev_status = field_value(_STATUS_FIELD, self._get_state())
+        await super().async_added_to_hass()
+        if restored is not None:
+            # Let Next Feed pick up the restored value.
+            async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=self._device_id))
+
+    @callback
+    def _signal_update(self) -> None:
+        status = field_value(_STATUS_FIELD, self._get_state())
+        previous, self._prev_status = self._prev_status, (status or self._prev_status)
+        if feed_finished(previous, status):
+            self._dev()[LAST_FEED_KEY] = dt_util.utcnow().isoformat()
+            self.async_write_ha_state()
+            async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=self._device_id))
+            return
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self):
+        return parse_time(self._dev().get(LAST_FEED_KEY))
+
+    @property
+    def available(self) -> bool:
+        st = self._get_state()
+        return bool(st) and not st.get("disabled", False)
+
+    @property
+    def extra_state_attributes(self):
+        return {"sidekick_device_id": self._device_id, "sidekick_role": "last_feed"}
+
+
+class SmartHQNextFeedSensor(SmartHQSidekickTimestampSensor):
+    """Next feed: the cloud's feed timer when it runs, else an Auto-mode estimate."""
+
+    def _estimate(self):
+        main = _sidekick_main_state(self.hass, self._entry, self._device_id)
+        last = (_store(self.hass, self._entry).get(self._device_id) or {}).get(LAST_FEED_KEY)
+        return estimate_next_feed(field_value(_MODE_FIELD, main), field_value(_STATUS_FIELD, main), last)
+
+    @property
+    def native_value(self):
+        actual = timer_target(self._domain, self._get_state(), dt_util.utcnow())
+        return actual if actual is not None else self._estimate()
+
+    @property
+    def extra_state_attributes(self):
+        actual = timer_target(self._domain, self._get_state(), dt_util.utcnow())
+        estimated = actual is None and self._estimate() is not None
+        return {
+            "sidekick_device_id": self._device_id,
+            "sidekick_role": self._sidekick_role,
+            "estimated": estimated,
+            "source": "feed timer" if actual is not None else ("last feed + 24 h" if estimated else None),
+        }
+
+
 def _build_standard_sensors(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -1741,6 +1829,16 @@ def _build_standard_sensors(
             entity._attr_icon = "mdi:scale-balance"
             result.append(entity)
             existing_uids.add(uid)
+        uid = make_unique_id(device_id, service_id, "sourdough_last_feed")
+        if uid not in existing_uids:
+            entity = SmartHQLastFeedSensor(
+                hass, entry, device_id, service_id, dev_name, "Last Feed",
+                "state", SensorDeviceClass.TIMESTAMP, None, uid,
+            )
+            entity._attr_name = "Last Feed"
+            entity._attr_icon = "mdi:bread-slice-outline"
+            result.append(entity)
+            existing_uids.add(uid)
         uid = make_unique_id(device_id, service_id, "sourdough_next_goal")
         if uid not in existing_uids:
             entity = SmartHQNextGoalSensor(
@@ -1778,7 +1876,8 @@ def _build_standard_sensors(
         target_label = timer_target_label(service_domain)
         uid = make_unique_id(device_id, service_id, "timer_target")
         if target_label and uid not in existing_uids:
-            entity = SmartHQSidekickTimestampSensor(
+            cls = SmartHQNextFeedSensor if tail == "feed" else SmartHQSidekickTimestampSensor
+            entity = cls(
                 hass, entry, device_id, service_id, dev_name,
                 target_label, key, SensorDeviceClass.TIMESTAMP, None, uid,
             )

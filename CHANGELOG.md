@@ -1,11 +1,17 @@
 # Changelog
 
+## 1.7.1
+
+- **Last Feed**: new timestamp sensor recording when the Sidekick last finished feeding (the status leaving "feeding"). It is restored across restarts and stays empty until the first feeding is seen.
+- **Next Feed** now estimates the next feeding in Auto goal mode as Last Feed + 24 hours, because Auto mode schedules feeds on the appliance and the cloud reports no feed timer. The `estimated` and `source` attributes say whether the value is an estimate; a running feed timer from the cloud always takes precedence.
+- Fixed Goal Reached At / Since Done drifting forward on every refresh. The cloud's completion timer is a static value with no timestamp, so timers without a known reading time now report unknown instead of being anchored to "now".
+
 ## 1.7.0
 
 - Timer sensors are now anchored to the time SmartHQ says each reading was valid (`lastStateTime`) and count down locally, instead of freezing at the value loaded at startup. Idle timers report unknown instead of `0`.
 - New timestamp sensors: **Next Feed**, **Crock Full At**, **Goal Reached At**, and **Next Goal** (the next date/time of the weekly goal).
 - Sidekick service state is re-read over REST every 10 minutes, because the cloud does not push timer progress over the WebSocket.
-- Starter Status, Starter Mode, and Goal Day are enum sensors with readable names ("In progress", "Auto goal", "Friday"). The underlying state for "in progress" changes from `in.progress` to `in_progress`; update any automations that compared against the old value. The original token is kept in the `raw_value` attribute.
+- Starter Status and Starter Mode are enum sensors with readable names ("In progress", "Auto goal"). The underlying state for "in progress" changes from `in.progress` to `in_progress`; update any automations that compared against the old value. The original token is kept in the `raw_value` attribute.
 - Removed the duplicate "Mode" sensor that showed the temperature unit (use the Temperature Unit select).
 - **Entity cleanup** (replaced entities are removed from the registry automatically):
   - Goal Day, Goal Hour, Goal Minute and Goal Schedule are replaced by the single **Next Goal** timestamp.
