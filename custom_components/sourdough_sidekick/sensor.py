@@ -35,7 +35,7 @@ _LOGGER = logging.getLogger(__name__)
 
 from .const import DOMAIN, MANUFACTURER, DEFAULT_NAME, sdev_prefix, OPTION_SHOW_ALT_TEMPS
 from .sidekick import (
-    goal_schedule,
+    is_sidekick,
     next_goal,
     timer_label,
     timer_running,
@@ -43,7 +43,16 @@ from .sidekick import (
     timer_target,
     timer_target_label,
 )
-from .sourdough import FIELDS as SOURDOUGH_FIELDS, SourdoughField, field_options, field_unit, field_value
+from .sourdough import (
+    ENTITY_FIELD_KEYS,
+    FIELDS as SOURDOUGH_FIELDS,
+    RETIRED_UID_SUFFIXES,
+    SourdoughField,
+    feeding_recipe,
+    field_options,
+    field_unit,
+    field_value,
+)
 from .dispatcher import SIGNAL_DEVICE_UPDATED
 from .service_registry import (
     TEMPERATURE_SERVICE,
@@ -792,8 +801,12 @@ class SmartHQTempSensor(SmartHQServiceSensor):
             translation_key=translation_key,
         )
 
-    # device_class is intentionally NOT set to SensorDeviceClass.TEMPERATURE.
-    # See SmartHQRawTempSensor for the explanation.
+    # The native unit tracks the device's own °F/°C setting and the value is
+    # converted to match, so the temperature device class is accurate and lets
+    # HA graph it and convert to the user's display unit.
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
 
     def _get_state(self) -> dict:
         """Return service state: WS snapshot first, then coordinator.data fallback."""
@@ -1616,20 +1629,26 @@ class _TickingSensor(SmartHQServiceSensor):
         self.async_write_ha_state()
 
 
-class SmartHQGoalScheduleSensor(SmartHQServiceSensor):
-    """Combine the advertised weekday and time without assuming a calendar date."""
+class SmartHQFeedingRecipeSensor(SmartHQServiceSensor):
+    """One readable summary of the active recipe; the numbers are attributes."""
+
+    def __init__(self, *args, config=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._config = config or {}
 
     @property
     def native_value(self):
-        return goal_schedule(self._get_state())
+        return feeding_recipe(self._get_state(), self._config)[0]
 
     @property
     def available(self):
-        return not self._get_state().get("disabled", False) and self.native_value is not None
+        st = self._get_state()
+        return bool(st) and not st.get("disabled", False)
 
     @property
     def extra_state_attributes(self):
-        return {"sidekick_device_id": self._device_id, "sidekick_role": "goal_schedule"}
+        attrs = feeding_recipe(self._get_state(), self._config)[1]
+        return {"sidekick_device_id": self._device_id, "sidekick_role": "feeding_recipe", **attrs}
 
 
 class SmartHQNextGoalSensor(_TickingSensor):
@@ -1700,6 +1719,8 @@ def _build_standard_sensors(
     result: list[SensorEntity] = []
     if stype == SOURDOUGHSTARTER_SERVICE:
         for field in SOURDOUGH_FIELDS:
+            if field.key not in ENTITY_FIELD_KEYS:
+                continue  # folded into Next Goal / Feeding Recipe below
             uid = make_unique_id(device_id, service_id, field.uid)
             if uid in existing_uids:
                 continue
@@ -1710,12 +1731,15 @@ def _build_standard_sensors(
             existing_uids.add(uid)
             if used_pairs is not None:
                 used_pairs.add((service_id, field.key))
-        uid = make_unique_id(device_id, service_id, "sourdough_goal_schedule")
+        uid = make_unique_id(device_id, service_id, "sourdough_feeding_recipe")
         if uid not in existing_uids:
-            result.append(SmartHQGoalScheduleSensor(
-                hass, entry, device_id, service_id, dev_name, "Goal Schedule",
-                "goalDay", None, None, uid,
-            ))
+            entity = SmartHQFeedingRecipeSensor(
+                hass, entry, device_id, service_id, dev_name, "Feeding Recipe",
+                "mode", None, None, uid, config=service_config or {},
+            )
+            entity._attr_name = "Feeding Recipe"
+            entity._attr_icon = "mdi:scale-balance"
+            result.append(entity)
             existing_uids.add(uid)
         uid = make_unique_id(device_id, service_id, "sourdough_next_goal")
         if uid not in existing_uids:
@@ -1737,9 +1761,12 @@ def _build_standard_sensors(
         tail = service_domain.split(".")[-1]
         uid = make_unique_id(device_id, service_id, "timer_remaining")
         if uid not in existing_uids:
+            # Countdown that changes every minute; the timestamp sensor below
+            # is the primary entity, so this one ships disabled.
             entity = SmartHQSidekickTimerSensor(
                 hass, entry, device_id, service_id, dev_name,
                 timer_label(service_domain, key), key, SensorDeviceClass.DURATION, "s", uid,
+                enabled_default=False,
             )
             entity._attr_name = timer_label(service_domain, key)
             entity._sidekick_role = "timer_" + tail
@@ -1853,7 +1880,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                     if "measurement" in dom.lower() and "smoker" in sdev.lower():
                         label = "Cavity Temperature"
                     else:
-                        _base = _label_for_key("fahrenheit", stype, dom)
+                        # Unit follows the device setting, so no "(°F)" in the name.
+                        _base = _label_for_key("fahrenheit", stype, dom).replace(" (°F)", "")
                         _prefix = sdev_prefix(sdev)
                         label = f"{_prefix} {_base}".strip() if _prefix else _base
 
@@ -1883,6 +1911,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                         if ha_unit is None and dev_class is None
                         else None
                     )
+                    diagnostic = dom.rsplit(".", 1)[-1] == "rssi"
+                    if diagnostic:
+                        label_base = "Signal Strength"
+                        state_class = SensorStateClass.MEASUREMENT
                     uid = make_unique_id(device_id, service_id, "integer")
                     if uid not in existing_uids:
                         entities.append(SmartHQServiceSensor(
@@ -1891,6 +1923,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                             dev_class, ha_unit, uid,
                             translation_key=_make_translation_key(label_base),
                             state_class=state_class,
+                            entity_category=EntityCategory.DIAGNOSTIC if diagnostic else None,
+                            enabled_default=not diagnostic,
                         ))
                         existing_uids.add(uid)
                         used_pairs.add((service_id, "value"))
@@ -1967,6 +2001,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     for did in list(_store(hass, entry).keys()):
         snapshot_entities.extend(list(_iter_dynamic_sensors(hass, entry, did, used_pairs)))
 
+    _remove_retired_sidekick_entities(hass, entry, coordinator)
+
     all_entities = entities + snapshot_entities
     if all_entities:
         _LOGGER.debug(
@@ -1974,3 +2010,36 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             len(all_entities), len(entities), len(snapshot_entities),
         )
         async_add_entities(all_entities, update_before_add=False)
+
+
+def _remove_retired_sidekick_entities(hass: HomeAssistant, entry: ConfigEntry, coordinator) -> None:
+    """Drop registry entries for Sidekick sensors that were replaced.
+
+    Goal day/hour/minute/schedule became Next Goal; ratio/amount/frequency
+    became Feeding Recipe; the raw "Mode" sensor duplicated the temperature
+    unit select. Without this they would linger as unavailable entities.
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    if not coordinator or not coordinator.data:
+        return
+    registry = er.async_get(hass)
+    retired: set[str] = set()
+    for device_id, device_item in coordinator.data.items():
+        item = device_item.get("item") or {}
+        if not is_sidekick(item):
+            continue
+        for svc in item.get("services") or []:
+            if not isinstance(svc, dict):
+                continue
+            sid = svc.get("serviceId") or svc.get("id") or ""
+            stype = svc.get("serviceType") or ""
+            dom = svc.get("domainType") or ""
+            if stype == SOURDOUGHSTARTER_SERVICE:
+                retired.update(make_unique_id(device_id, sid, sfx) for sfx in RETIRED_UID_SUFFIXES)
+            elif stype == "cloud.smarthq.service.mode" and dom.rsplit(".", 1)[-1] in _SELECT_MODE_DOMAINS:
+                retired.add(f"{DOMAIN}:{device_id}:sensor:{sid}:mode")
+    for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if reg_entry.domain == "sensor" and reg_entry.unique_id in retired:
+            _LOGGER.info("Removing replaced Sidekick entity %s", reg_entry.entity_id)
+            registry.async_remove(reg_entry.entity_id)

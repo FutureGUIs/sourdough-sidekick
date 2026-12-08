@@ -169,7 +169,7 @@ class SmartHQStringTextEntity(TextEntity):
         self._device_id = device_id
         self._service_id = service_id
         self._attr_unique_id = unique_id
-        self._attr_name = f"{dev_name} {label}"
+        self._attr_name = f"{label}"
         self._attr_native_value: Optional[str] = None
 
     def _get_state(self) -> Dict[str, Any]:
