@@ -93,7 +93,10 @@ def timer_target(domain, state, now):
     if not timer_running(state):
         return None
     seconds = _timer_seconds(state)
-    anchor = parse_time(state.get(STATE_TIME_KEY)) or parse_time(now)
+    # Without a time the reading was valid at, seconds cannot be placed on a
+    # clock. Falling back to "now" made targets slide forward on every
+    # refresh (the complete timer is a static value with no lastStateTime).
+    anchor = parse_time(state.get(STATE_TIME_KEY))
     if anchor is None:
         return None
     if domain.endswith('.complete'):
@@ -141,6 +144,29 @@ def service_state_from_item(svc):
     if parse_time(svc.get('lastStateTime')) is not None:
         full[STATE_TIME_KEY] = svc['lastStateTime']
     return full
+
+
+FEED_INTERVAL = timedelta(hours=24)
+FEEDING = 'feeding'
+# Statuses during which Auto mode keeps feeding toward the goal.
+AUTO_FEEDING_STATUSES = ('in_progress', FEEDING)
+
+
+def feed_finished(previous_status, status):
+    """A feeding ended: the status left `feeding` (one feed can pulse several times)."""
+    return previous_status == FEEDING and status not in (None, FEEDING)
+
+
+def estimate_next_feed(mode, status, last_feed, interval=FEED_INTERVAL):
+    """Auto mode schedules feeds on the appliance and does not report them.
+
+    Estimate one interval after the last observed feed while an Auto run is
+    active; otherwise there is no basis for a guess.
+    """
+    last = parse_time(last_feed)
+    if mode != 'auto' or status not in AUTO_FEEDING_STATUSES or last is None:
+        return None
+    return last + interval
 
 
 def timer_target_label(domain):
