@@ -9,8 +9,8 @@ Monitor your Sourdough Sidekick and manage supported settings through the SmartH
 
 ## Features
 
-- Starter mode/status, feeding recipe amounts and ratios, and crock presence.
-- Goal weekday/time, next-feed timer, full-crock timer, and time since completion.
+- Starter status and mode with readable names (for example "In progress", "Auto goal"), feeding recipe amounts and ratios, and crock presence.
+- Goal weekday/time and the next goal date, plus next-feed, crock-full, and goal-reached times (as timestamps and live countdowns).
 - Sound, display brightness, temperature units, and temperature offset when exposed by the device's public API.
 - Firmware update entities with manual installation, eligibility checks, and version confirmation.
 - Live cloud updates and local Sourdough Sidekick icons for light/dark mode.
@@ -20,7 +20,7 @@ Sound, brightness, and firmware installation have been confirmed on the owner's 
 
 ## Install with HACS
 
-Requires **Home Assistant 2026.3 or newer** and HACS.
+Requires **Home Assistant 2026.11 or newer** and HACS.
 
 [Open this repository in HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=FutureGUIs&repository=sourdough-sidekick&category=integration)
 

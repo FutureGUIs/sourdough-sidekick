@@ -24,11 +24,11 @@ def make_dashboard(states, device_id):
         entities = [eid for role in fields for eid in roles.get(role, [])]
         return {'type': 'entities', 'title': title, 'show_header_toggle': False, 'entities': entities} if entities else None
 
-    status = group('Starter', ['state', 'mode', 'crock_present', 'timer_feed', 'timer_full', 'timer_complete'])
+    status = group('Starter', ['state', 'mode', 'crock_present', 'at_feed', 'timer_feed', 'at_full', 'timer_full', 'at_complete', 'timer_complete'])
     if status: cards.append(status)
     mode_id = (roles.get('mode') or [None])[0]
     for mode, title, fields in [
-        ('auto', 'Auto Goal', ['goal_schedule', 'goalAmount']),
+        ('auto', 'Auto Goal', ['next_goal', 'goal_schedule', 'goalAmount']),
         ('ratio', 'By Ratio', ['starterRatio', 'flourRatio', 'waterRatio', 'feedingFrequency']),
         ('custom', 'Custom Feeding', ['starterMass', 'flourMass', 'waterMass', 'feedingFrequency']),
     ]:

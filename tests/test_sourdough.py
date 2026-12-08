@@ -40,12 +40,25 @@ class TestSourdoughReadings(unittest.TestCase):
                 self.assertIsNone(model.field_value(FIELDS['goalAmount'], {'goalAmount': value}))
 
     def test_enum_prefix_removed_without_losing_words(self):
-        self.assertEqual(model.field_value(FIELDS['state'], {'state': 'cloud.smarthq.type.runstatus.in.progress'}), 'in.progress')
+        self.assertEqual(model.field_value(FIELDS['state'], {'state': 'cloud.smarthq.type.runstatus.in.progress'}), 'in_progress')
         self.assertEqual(model.field_value(FIELDS['mode'], {'mode': 'cloud.smarthq.type.mode.ratio'}), 'ratio')
         self.assertEqual(model.field_value(FIELDS['goalDay'], {'goalDay': 'cloud.smarthq.type.weekday.sunday'}), 'sunday')
 
     def test_unknown_enum_is_preserved(self):
-        self.assertEqual(model.field_value(FIELDS['mode'], {'mode': 'future-mode'}), 'future-mode')
+        self.assertEqual(model.field_value(FIELDS['mode'], {'mode': 'future-mode'}), 'future_mode')
+
+    def test_enum_states_are_translation_safe(self):
+        for field in ('state', 'mode', 'goalDay'):
+            for option in FIELDS[field].options:
+                with self.subTest(option=option):
+                    self.assertRegex(option, r'^[a-z0-9_]+$')
+        self.assertIn('in_progress', FIELDS['state'].options)
+        self.assertIn('complete', FIELDS['state'].options)  # blueprint trigger
+
+    def test_enum_options_include_unrecognised_current_value(self):
+        self.assertEqual(model.field_options(FIELDS['mode'], 'future_mode')[-1], 'future_mode')
+        self.assertEqual(model.field_options(FIELDS['mode'], 'auto'), list(FIELDS['mode'].options))
+        self.assertIsNone(model.field_options(FIELDS['goalAmount'], 5))
 
     def test_bad_enum_is_unknown(self):
         for value in [None, '', 0, False]:

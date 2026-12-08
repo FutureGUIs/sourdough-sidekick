@@ -13,6 +13,7 @@ from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
 from .coordinator import SmartHQCoordinator
+from .sidekick import STATE_TIME_KEY, is_sidekick, service_state_from_item
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -103,19 +104,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             state = svc.get("state") or {}
             
             if sid:
-                # Store metadata as well (same structure as ws_client.py)
-                full_state = dict(state) if isinstance(state, dict) else {}
-                full_state["serviceType"] = stype
-                full_state["domainType"] = dtype
-                if "serviceDeviceType" in svc:
-                    full_state["serviceDeviceType"] = svc["serviceDeviceType"]
-                if "label" in svc:
-                    full_state["label"] = svc["label"]
-                if "name" in svc:
-                    full_state["name"] = svc["name"]
-                if "config" in svc:
-                    full_state["config"] = svc["config"]
-                services_map[sid] = full_state
+                # Same structure as ws_client.py, plus lastStateTime for timers.
+                services_map[sid] = service_state_from_item(svc)
             if stype and dtype and sid:
                 index_map[(stype, dtype)] = sid
         
@@ -160,6 +150,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # app. 10 min is sufficient for low-frequency notification/alert toggles
     # and reduces API traffic by ~95 % compared to the previous 30-second cadence.
     _SETTINGS_POLL_INTERVAL = 600  # seconds
+
+    async def _refresh_sidekick_services(device_id: str) -> None:
+        """Re-read Sidekick service state over REST.
+
+        The WebSocket does not push cycle-timer progress, so without this the
+        feed/full/complete timers keep whatever was loaded at startup.
+        """
+        from .dispatcher import SIGNAL_DEVICE_UPDATED
+        from homeassistant.helpers.dispatcher import async_dispatcher_send
+
+        dev = store.get(device_id) or {}
+        snap = dev.get("snapshot") or {}
+        if not is_sidekick(snap.get("raw") or {}) and snap.get("deviceType") != "cloud.smarthq.device.sourdoughstarter":
+            return
+        item = await api.async_get_device_item(device_id)
+        services = snap.setdefault("services", {})
+        changed = False
+        for svc in (item or {}).get("services") or []:
+            sid = str(svc.get("serviceId") or "") if isinstance(svc, dict) else ""
+            if not sid:
+                continue
+            fresh = service_state_from_item(svc)
+            merged = dict(services.get(sid) or {})
+            merged.update(fresh)
+            if STATE_TIME_KEY not in fresh:
+                # Never pair a new reading with an old anchor.
+                merged.pop(STATE_TIME_KEY, None)
+            if merged != services.get(sid):
+                services[sid] = merged
+                changed = True
+        if changed:
+            _LOGGER.debug("[SERVICE_POLL] Refreshed Sidekick services for %s", device_id[:8])
+            async_dispatcher_send(hass, SIGNAL_DEVICE_UPDATED.format(device_id=device_id))
+
     async def _poll_settings():
         """Poll device settings periodically since WebSocket doesn't push them."""
         from .dispatcher import SIGNAL_DEVICE_UPDATED
@@ -189,6 +213,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 async_dispatcher_send(hass, SIGNAL_DEVICE_UPDATED.format(device_id=device_id))
                     except Exception as e:
                         _LOGGER.debug("[SETTINGS_POLL] Failed for %s: %s", device_id[:8], e)
+                    try:
+                        await _refresh_sidekick_services(device_id)
+                    except Exception as e:  # noqa: BLE001
+                        _LOGGER.debug("[SERVICE_POLL] Failed for %s: %s", device_id[:8], e)
             except Exception as e:
                 _LOGGER.error("[SETTINGS_POLL] Error: %s", e)
     

@@ -25,14 +25,25 @@ from homeassistant.const import (
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
+from datetime import timedelta
 from homeassistant.helpers.entity import EntityCategory
 import logging
 
 _LOGGER = logging.getLogger(__name__)
 
 from .const import DOMAIN, MANUFACTURER, DEFAULT_NAME, sdev_prefix, OPTION_SHOW_ALT_TEMPS
-from .sidekick import goal_schedule, timer_label
-from .sourdough import FIELDS as SOURDOUGH_FIELDS, SourdoughField, field_unit, field_value
+from .sidekick import (
+    goal_schedule,
+    next_goal,
+    timer_label,
+    timer_running,
+    timer_seconds_now,
+    timer_target,
+    timer_target_label,
+)
+from .sourdough import FIELDS as SOURDOUGH_FIELDS, SourdoughField, field_options, field_unit, field_value
 from .dispatcher import SIGNAL_DEVICE_UPDATED
 from .service_registry import (
     TEMPERATURE_SERVICE,
@@ -110,6 +121,10 @@ _PREFERRED_SERVICE_ORDER = [
 ]
 
 # Real-time meaningful keys (skip service if none of these keys exist)
+# Mode services that already have a select entity; a raw "Mode" sensor
+# duplicating them (e.g. "FAHRENHEIT") is noise.
+_SELECT_MODE_DOMAINS = {"temperatureunits", "volume", "brightness"}
+
 _ACTIVE_KEYS = {
     # Temperature
     "cavityTemperatureCelsiusConverted",
@@ -1093,6 +1108,8 @@ def _iter_dynamic_sensors(
                 continue
             if key not in _ACTIVE_KEYS:
                 continue
+            if key == "mode" and stype == "cloud.smarthq.service.mode" and (dom or "").rsplit(".", 1)[-1] in _SELECT_MODE_DOMAINS:
+                continue
             if not _allow_key_for_system_unit(hass, entry, key, device_id):
                 continue
 
@@ -1545,16 +1562,34 @@ class SmartHQSourdoughSensor(SmartHQServiceSensor):
     def __init__(self, hass, entry, device_id, service_id, dev_name, field, config, unique_id):
         self._field: SourdoughField = field
         unit = field_unit(field, config)
+        if field.kind == "enum":
+            device_class = SensorDeviceClass.ENUM
+        elif unit is not None:
+            device_class = SensorDeviceClass.WEIGHT
+        else:
+            device_class = None
         super().__init__(
             hass, entry, device_id, service_id, dev_name, field.label, field.key,
-            SensorDeviceClass.WEIGHT if unit is not None else None, unit, unique_id,
+            device_class, unit, unique_id,
         )
         self._attr_name = field.label
         self._attr_icon = "mdi:bread-slice"
+        if field.translation_key:
+            # Name stays the explicit label; the key provides readable state names.
+            self._attr_translation_key = field.translation_key
+
+    @property
+    def options(self):
+        return field_options(self._field, self.native_value)
 
     @property
     def extra_state_attributes(self):
-        return {"sidekick_device_id": self._device_id, "sidekick_role": self._field.key}
+        attrs = {"sidekick_device_id": self._device_id, "sidekick_role": self._field.key}
+        if self._field.kind == "enum":
+            raw = self._get_state().get(self._field.key)
+            if isinstance(raw, str):
+                attrs["raw_value"] = raw.removeprefix(self._field.enum_prefix)
+        return attrs
 
     @property
     def native_value(self):
@@ -1563,6 +1598,22 @@ class SmartHQSourdoughSensor(SmartHQServiceSensor):
     @property
     def available(self) -> bool:
         return super().available and self.native_value is not None
+
+
+class _TickingSensor(SmartHQServiceSensor):
+    """Re-evaluates once a minute so countdowns move between cloud pushes."""
+
+    _tick_interval = timedelta(minutes=1)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_track_time_interval(self.hass, self._async_tick, self._tick_interval)
+        )
+
+    @callback
+    def _async_tick(self, _now) -> None:
+        self.async_write_ha_state()
 
 
 class SmartHQGoalScheduleSensor(SmartHQServiceSensor):
@@ -1581,7 +1632,52 @@ class SmartHQGoalScheduleSensor(SmartHQServiceSensor):
         return {"sidekick_device_id": self._device_id, "sidekick_role": "goal_schedule"}
 
 
-class SmartHQSidekickTimerSensor(SmartHQServiceSensor):
+class SmartHQNextGoalSensor(_TickingSensor):
+    """Next date/time the Sidekick aims to have starter ready (weekly goal)."""
+
+    @property
+    def native_value(self):
+        return next_goal(self._get_state(), dt_util.now())
+
+    @property
+    def available(self):
+        return not self._get_state().get("disabled", False) and self.native_value is not None
+
+    @property
+    def extra_state_attributes(self):
+        return {"sidekick_device_id": self._device_id, "sidekick_role": "next_goal"}
+
+
+class SmartHQSidekickTimerSensor(_TickingSensor):
+    """Live duration for a Sidekick cycle timer; unknown while the timer is idle."""
+
+    _sidekick_role = ""
+    _domain = ""
+
+    @property
+    def native_value(self):
+        return timer_seconds_now(self._domain, self._get_state(), dt_util.utcnow())
+
+    @property
+    def extra_state_attributes(self):
+        st = self._get_state()
+        return {
+            "sidekick_device_id": self._device_id,
+            "sidekick_role": self._sidekick_role,
+            "active": timer_running(st),
+        }
+
+
+class SmartHQSidekickTimestampSensor(SmartHQServiceSensor):
+    """Absolute time a Sidekick cycle timer points at (next feed, crock full, goal reached)."""
+
+    _sidekick_role = ""
+    _domain = ""
+
+    @property
+    def native_value(self):
+        return timer_target(self._domain, self._get_state(), dt_util.utcnow())
+
     @property
     def extra_state_attributes(self):
         return {"sidekick_device_id": self._device_id, "sidekick_role": self._sidekick_role}
@@ -1621,11 +1717,24 @@ def _build_standard_sensors(
                 "goalDay", None, None, uid,
             ))
             existing_uids.add(uid)
+        uid = make_unique_id(device_id, service_id, "sourdough_next_goal")
+        if uid not in existing_uids:
+            entity = SmartHQNextGoalSensor(
+                hass, entry, device_id, service_id, dev_name, "Next Goal",
+                "goalDay", SensorDeviceClass.TIMESTAMP, None, uid,
+            )
+            entity._attr_name = "Next Goal"
+            entity._attr_icon = "mdi:calendar-clock"
+            result.append(entity)
+            existing_uids.add(uid)
         return result
     if stype == CYCLETIMER_SERVICE and service_device_type == "cloud.smarthq.device.sourdoughstarter":
         # Only use documented secondsRemaining. Completion domain represents
         # time since completion even though the common schema uses this key.
+        # The cloud does not push every tick, so values are anchored to the
+        # service's lastStateTime and recomputed locally.
         key = "secondsRemaining"
+        tail = service_domain.split(".")[-1]
         uid = make_unique_id(device_id, service_id, "timer_remaining")
         if uid not in existing_uids:
             entity = SmartHQSidekickTimerSensor(
@@ -1633,11 +1742,25 @@ def _build_standard_sensors(
                 timer_label(service_domain, key), key, SensorDeviceClass.DURATION, "s", uid,
             )
             entity._attr_name = timer_label(service_domain, key)
-            entity._sidekick_role = "timer_" + service_domain.split(".")[-1]
+            entity._sidekick_role = "timer_" + tail
+            entity._domain = service_domain
             result.append(entity)
             existing_uids.add(uid)
             if used_pairs is not None:
                 used_pairs.add((service_id, key))
+        target_label = timer_target_label(service_domain)
+        uid = make_unique_id(device_id, service_id, "timer_target")
+        if target_label and uid not in existing_uids:
+            entity = SmartHQSidekickTimestampSensor(
+                hass, entry, device_id, service_id, dev_name,
+                target_label, key, SensorDeviceClass.TIMESTAMP, None, uid,
+            )
+            entity._attr_name = target_label
+            entity._attr_icon = "mdi:clock-outline"
+            entity._sidekick_role = "at_" + tail
+            entity._domain = service_domain
+            result.append(entity)
+            existing_uids.add(uid)
         return result
     for f in _STANDARD_SENSOR_SPECS.get(stype, []):
         uid = make_unique_id(device_id, service_id, f.uid)
