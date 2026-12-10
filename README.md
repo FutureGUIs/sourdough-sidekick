@@ -10,7 +10,7 @@ Monitor your Sourdough Sidekick and manage supported settings through the SmartH
 ## Features
 
 - Starter status and mode with readable names (for example "In progress", "Auto goal"), a Feeding Recipe summary for the active mode, goal amount, and crock presence.
-- Next Goal date/time, Last Feed, and Next Feed (estimated as last feed + 24 h in Auto goal mode, which does not report its schedule), plus Crock Full At and Goal Reached At when the cloud reports them. Optional live countdowns are available but disabled by default.
+- Next Goal date/time, Last Feed, and Next Feed (estimated from the interval between the last two feeds in Auto goal mode, which does not report its schedule), plus Crock Full At and Goal Reached At when the cloud reports them. Optional live countdowns are available but disabled by default.
 - Sound, display brightness, temperature units, and temperature offset when exposed by the device's public API.
 - Firmware update entities with manual installation, eligibility checks, and version confirmation.
 - Live cloud updates and local Sourdough Sidekick icons for light/dark mode.

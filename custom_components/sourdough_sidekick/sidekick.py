@@ -49,8 +49,25 @@ WEEKDAYS = ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 
 STATE_TIME_KEY = '_state_time'
 
 
+def _from_epoch(number):
+    # SmartHQ uses milliseconds in some payloads; accept seconds too.
+    if not isfinite(number) or number <= 0:
+        return None
+    seconds = number / 1000 if number > 1e11 else number
+    try:
+        return datetime.fromtimestamp(seconds, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
 def parse_time(value):
-    """Parse an ISO-8601 timestamp into an aware UTC datetime, or None."""
+    """Parse an ISO-8601 timestamp or epoch (s/ms) into an aware UTC datetime, or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return _from_epoch(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return _from_epoch(int(value.strip()))
     if isinstance(value, datetime):
         parsed = value
     elif isinstance(value, str) and value:
@@ -141,8 +158,9 @@ def service_state_from_item(svc):
     for key in ('serviceDeviceType', 'label', 'name', 'config'):
         if key in svc:
             full[key] = svc[key]
-    if parse_time(svc.get('lastStateTime')) is not None:
-        full[STATE_TIME_KEY] = svc['lastStateTime']
+    state_time = parse_time(svc.get('lastStateTime'))
+    if state_time is not None:
+        full[STATE_TIME_KEY] = state_time.isoformat()
     return full
 
 
@@ -157,16 +175,63 @@ def feed_finished(previous_status, status):
     return previous_status == FEEDING and status not in (None, FEEDING)
 
 
-def estimate_next_feed(mode, status, last_feed, interval=FEED_INTERVAL):
+# Two detections closer than this are one feed (a status change and the
+# starter-amount change from the same feeding arrive at slightly different times).
+FEED_MERGE_WINDOW = timedelta(hours=2)
+# Observed intervals outside this range mean a feed was missed (or the run
+# restarted), so they are not used for estimates.
+MIN_FEED_INTERVAL = timedelta(hours=4)
+MAX_FEED_INTERVAL = timedelta(hours=30)
+
+
+def mass_increased(previous_mass, mass):
+    """Starter in the crock went up: the Sidekick added flour and water."""
+    numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (previous_mass, mass))
+    return numbers and mass > previous_mass
+
+
+def record_feed(last_feed, previous_feed, at):
+    """Fold a detected feed into (last, previous), as ISO strings.
+
+    A detection within FEED_MERGE_WINDOW of the last feed is the same feed
+    (keep the later time); an older one is ignored.
+    """
+    at_dt, last_dt = parse_time(at), parse_time(last_feed)
+    if at_dt is None:
+        return last_feed, previous_feed
+    if last_dt is not None:
+        if abs(at_dt - last_dt) <= FEED_MERGE_WINDOW:
+            return max(at_dt, last_dt).isoformat(), previous_feed
+        if at_dt < last_dt:
+            return last_feed, previous_feed
+    return at_dt.isoformat(), (last_dt.isoformat() if last_dt else previous_feed)
+
+
+def learned_interval(last_feed, previous_feed):
+    """Interval between the last two feeds, if it looks like a real cycle."""
+    last, previous = parse_time(last_feed), parse_time(previous_feed)
+    if last is None or previous is None:
+        return None
+    interval = last - previous
+    return interval if MIN_FEED_INTERVAL <= interval <= MAX_FEED_INTERVAL else None
+
+
+def estimate_next_feed(mode, status, last_feed, previous_feed=None, interval=None):
     """Auto mode schedules feeds on the appliance and does not report them.
 
     Estimate one interval after the last observed feed while an Auto run is
-    active; otherwise there is no basis for a guess.
+    active: the last observed interval when it is plausible, else 24 h.
     """
     last = parse_time(last_feed)
     if mode != 'auto' or status not in AUTO_FEEDING_STATUSES or last is None:
         return None
+    interval = interval or learned_interval(last_feed, previous_feed) or FEED_INTERVAL
     return last + interval
+
+
+def format_interval(interval):
+    minutes = int(interval.total_seconds() // 60)
+    return f"{minutes // 60} h {minutes % 60} m" if minutes % 60 else f"{minutes // 60} h"
 
 
 def timer_target_label(domain):

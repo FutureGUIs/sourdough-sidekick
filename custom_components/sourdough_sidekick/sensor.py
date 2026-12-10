@@ -36,8 +36,13 @@ _LOGGER = logging.getLogger(__name__)
 
 from .const import DOMAIN, MANUFACTURER, DEFAULT_NAME, sdev_prefix, OPTION_SHOW_ALT_TEMPS
 from .sidekick import (
+    STATE_TIME_KEY,
     estimate_next_feed,
     feed_finished,
+    format_interval,
+    learned_interval,
+    mass_increased,
+    record_feed,
     is_sidekick,
     parse_time,
     next_goal,
@@ -1706,8 +1711,9 @@ class SmartHQSidekickTimestampSensor(SmartHQServiceSensor):
         return {"sidekick_device_id": self._device_id, "sidekick_role": self._sidekick_role}
 
 
-# Device-store key for the last observed feeding (ISO-8601 UTC).
+# Device-store keys for the last two observed feedings (ISO-8601 UTC).
 LAST_FEED_KEY = "last_feed"
+PREVIOUS_FEED_KEY = "previous_feed"
 _STATUS_FIELD = next(f for f in SOURDOUGH_FIELDS if f.key == "state")
 _MODE_FIELD = next(f for f in SOURDOUGH_FIELDS if f.key == "mode")
 
@@ -1718,23 +1724,33 @@ def _sidekick_main_state(hass, entry, device_id) -> dict:
 
 
 class SmartHQLastFeedSensor(SmartHQServiceSensor, RestoreSensor):
-    """When the Sidekick last finished feeding, seen as the status leaving "feeding".
+    """When the Sidekick last fed.
 
-    Auto mode does not report its feeding schedule, so this is observed from
-    status changes and restored across restarts.
+    Auto mode does not report its schedule, so feeds are observed two ways:
+    the status leaving "feeding", and the starter amount going up (the
+    status push is sometimes missed; the amount survives in the 10-minute
+    refresh, timed by the cloud's lastStateTime). Restored across restarts.
     """
 
     _prev_status = None
+    _prev_mass = None
 
     def _dev(self) -> dict:
         return _store(self.hass, self._entry).setdefault(self._device_id, {})
 
     async def async_added_to_hass(self) -> None:
         last = await self.async_get_last_sensor_data()
+        last_state = await self.async_get_last_state()
         restored = parse_time(last.native_value) if last else None
-        if restored is not None and not self._dev().get(LAST_FEED_KEY):
-            self._dev()[LAST_FEED_KEY] = restored.isoformat()
-        self._prev_status = field_value(_STATUS_FIELD, self._get_state())
+        restored_prev = parse_time((last_state.attributes if last_state else {}).get("previous_feed"))
+        dev = self._dev()
+        if restored is not None and not dev.get(LAST_FEED_KEY):
+            dev[LAST_FEED_KEY] = restored.isoformat()
+            if restored_prev is not None and not dev.get(PREVIOUS_FEED_KEY):
+                dev[PREVIOUS_FEED_KEY] = restored_prev.isoformat()
+        st = self._get_state()
+        self._prev_status = field_value(_STATUS_FIELD, st)
+        self._prev_mass = st.get("starterMass")
         await super().async_added_to_hass()
         if restored is not None:
             # Let Next Feed pick up the restored value.
@@ -1742,10 +1758,27 @@ class SmartHQLastFeedSensor(SmartHQServiceSensor, RestoreSensor):
 
     @callback
     def _signal_update(self) -> None:
-        status = field_value(_STATUS_FIELD, self._get_state())
-        previous, self._prev_status = self._prev_status, (status or self._prev_status)
-        if feed_finished(previous, status):
-            self._dev()[LAST_FEED_KEY] = dt_util.utcnow().isoformat()
+        st = self._get_state()
+        status = field_value(_STATUS_FIELD, st)
+        mass = st.get("starterMass")
+        detected = []
+        if feed_finished(self._prev_status, status):
+            detected.append(dt_util.utcnow())
+        if mass_increased(self._prev_mass, mass):
+            detected.append(parse_time(st.get(STATE_TIME_KEY)) or dt_util.utcnow())
+        if status is not None:
+            self._prev_status = status
+        if isinstance(mass, (int, float)) and not isinstance(mass, bool):
+            self._prev_mass = mass
+
+        dev = self._dev()
+        before = (dev.get(LAST_FEED_KEY), dev.get(PREVIOUS_FEED_KEY))
+        last, previous = before
+        for at in detected:
+            last, previous = record_feed(last, previous, at)
+        if (last, previous) != before:
+            dev[LAST_FEED_KEY], dev[PREVIOUS_FEED_KEY] = last, previous
+            _LOGGER.debug("Sidekick %s fed at %s (previous %s)", self._device_id[:8], last, previous)
             self.async_write_ha_state()
             async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=self._device_id))
             return
@@ -1762,16 +1795,27 @@ class SmartHQLastFeedSensor(SmartHQServiceSensor, RestoreSensor):
 
     @property
     def extra_state_attributes(self):
-        return {"sidekick_device_id": self._device_id, "sidekick_role": "last_feed"}
+        dev = self._dev()
+        interval = learned_interval(dev.get(LAST_FEED_KEY), dev.get(PREVIOUS_FEED_KEY))
+        return {
+            "sidekick_device_id": self._device_id,
+            "sidekick_role": "last_feed",
+            "previous_feed": dev.get(PREVIOUS_FEED_KEY),
+            "feed_interval_minutes": int(interval.total_seconds() // 60) if interval else None,
+        }
 
 
 class SmartHQNextFeedSensor(SmartHQSidekickTimestampSensor):
     """Next feed: the cloud's feed timer when it runs, else an Auto-mode estimate."""
 
+    def _feeds(self):
+        dev = _store(self.hass, self._entry).get(self._device_id) or {}
+        return dev.get(LAST_FEED_KEY), dev.get(PREVIOUS_FEED_KEY)
+
     def _estimate(self):
         main = _sidekick_main_state(self.hass, self._entry, self._device_id)
-        last = (_store(self.hass, self._entry).get(self._device_id) or {}).get(LAST_FEED_KEY)
-        return estimate_next_feed(field_value(_MODE_FIELD, main), field_value(_STATUS_FIELD, main), last)
+        last, previous = self._feeds()
+        return estimate_next_feed(field_value(_MODE_FIELD, main), field_value(_STATUS_FIELD, main), last, previous)
 
     @property
     def native_value(self):
@@ -1782,11 +1826,18 @@ class SmartHQNextFeedSensor(SmartHQSidekickTimestampSensor):
     def extra_state_attributes(self):
         actual = timer_target(self._domain, self._get_state(), dt_util.utcnow())
         estimated = actual is None and self._estimate() is not None
+        if actual is not None:
+            source = "feed timer"
+        elif estimated:
+            interval = learned_interval(*self._feeds())
+            source = f"last feed + {format_interval(interval)} (learned)" if interval else "last feed + 24 h"
+        else:
+            source = None
         return {
             "sidekick_device_id": self._device_id,
             "sidekick_role": self._sidekick_role,
             "estimated": estimated,
-            "source": "feed timer" if actual is not None else ("last feed + 24 h" if estimated else None),
+            "source": source,
         }
 
 
