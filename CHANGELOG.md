@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.2
+
+- **Last Feed** also detects feeds from the starter amount going up, not just from the status changing to "feeding". The cloud does not always push the short "feeding" status (a Dec 9 feed was missed), but the new starter amount always arrives; the feed is timed by the cloud's own timestamp for that change when available. A status change and an amount change within two hours count as one feed, and a drop in the amount (starter removed by hand) is not a feed.
+- **Next Feed** in Auto goal mode now uses the observed interval between the last two feeds (about 21 h 40 m on a real run) instead of a flat 24 hours. Intervals outside 4-30 hours, which mean a feed was missed, fall back to 24 hours. The `source` attribute shows which was used, and Last Feed has `previous_feed` and `feed_interval_minutes` attributes.
+
 ## 1.7.1
 
 - **Last Feed**: new timestamp sensor recording when the Sidekick last finished feeding (the status leaving "feeding"). It is restored across restarts and stays empty until the first feeding is seen.

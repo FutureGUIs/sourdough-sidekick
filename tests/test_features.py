@@ -128,6 +128,45 @@ class TestFeatures(unittest.TestCase):
         self.assertFalse(helpers.feed_finished('feeding', None))  # unavailable is not a finished feed
         self.assertFalse(helpers.feed_finished('feeding', 'feeding'))
 
+    def test_parse_time_accepts_epoch(self):
+        from datetime import datetime, timezone
+        expected = datetime(2026, 12, 9, 21, 25, tzinfo=timezone.utc)
+        for value in (1796851500000, '1796851500000', 1796851500, '2026-12-09T21:25:00Z', '2026-12-09T21:25:00.000Z'):
+            with self.subTest(value=value):
+                self.assertEqual(helpers.parse_time(value), expected)
+        for value in (True, 0, -5, '', 'garbage', None, float('nan')):
+            with self.subTest(value=value):
+                self.assertIsNone(helpers.parse_time(value))
+
+    def test_mass_increase_is_a_feed(self):
+        self.assertTrue(helpers.mass_increased(45, 81))
+        for prev, new in [(81, 81), (117, 60), (None, 81), (81, None), (True, 81)]:
+            self.assertFalse(helpers.mass_increased(prev, new))
+
+    def test_record_feed_merges_and_shifts(self):
+        # Live Dec 8 feed: mass rose at 18:47:04, status left feeding at 18:48:02.
+        last, prev = helpers.record_feed('2026-12-08T02:04:03+00:00', None, '2026-12-08T23:47:04+00:00')
+        self.assertEqual((last, prev), ('2026-12-08T23:47:04+00:00', '2026-12-08T02:04:03+00:00'))
+        last, prev = helpers.record_feed(last, prev, '2026-12-08T23:48:02+00:00')
+        self.assertEqual((last, prev), ('2026-12-08T23:48:02+00:00', '2026-12-08T02:04:03+00:00'))
+        # A stale, older detection is ignored.
+        self.assertEqual(helpers.record_feed(last, prev, '2026-12-08T10:00:00+00:00'), (last, prev))
+        # Garbage time changes nothing.
+        self.assertEqual(helpers.record_feed(last, prev, None), (last, prev))
+
+    def test_learned_interval_and_estimate(self):
+        from datetime import datetime, timedelta, timezone
+        last, prev = '2026-12-09T21:25:00+00:00', '2026-12-08T23:48:02+00:00'
+        self.assertEqual(helpers.learned_interval(last, prev), timedelta(hours=21, minutes=36, seconds=58))
+        self.assertEqual(helpers.estimate_next_feed('auto', 'in_progress', last, prev),
+                         datetime(2026, 12, 10, 19, 1, 58, tzinfo=timezone.utc))
+        # A missed feed makes a ~43 h gap: ignored, fall back to 24 h.
+        self.assertIsNone(helpers.learned_interval('2026-12-10T19:00:00+00:00', '2026-12-08T23:48:02+00:00'))
+        self.assertEqual(helpers.estimate_next_feed('auto', 'in_progress', '2026-12-10T19:00:00+00:00', '2026-12-08T23:48:02+00:00'),
+                         datetime(2026, 12, 11, 19, 0, tzinfo=timezone.utc))
+        self.assertEqual(helpers.format_interval(timedelta(hours=21, minutes=42)), '21 h 42 m')
+        self.assertEqual(helpers.format_interval(timedelta(hours=24)), '24 h')
+
     def test_estimate_next_feed(self):
         from datetime import datetime, timezone
         last = '2026-12-08T02:04:03+00:00'
@@ -155,7 +194,7 @@ class TestFeatures(unittest.TestCase):
                'serviceDeviceType': 'cloud.smarthq.device.sourdoughstarter', 'lastStateTime': '2026-12-08T02:04:03.291Z',
                'state': {'secondsRemaining': 100, 'active': True}}
         st = helpers.service_state_from_item(svc)
-        self.assertEqual(st['_state_time'], '2026-12-08T02:04:03.291Z')
+        self.assertEqual(st['_state_time'], '2026-12-08T02:04:03.291000+00:00')
         self.assertEqual(st['domainType'], 'cloud.smarthq.domain.feed')
         self.assertEqual(st['secondsRemaining'], 100)
         self.assertNotIn('_state_time', helpers.service_state_from_item({**svc, 'lastStateTime': 'garbage'}))

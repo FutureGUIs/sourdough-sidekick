@@ -172,6 +172,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not sid:
                 continue
             fresh = service_state_from_item(svc)
+            if fresh.get("serviceType", "").startswith("cloud.smarthq.service.sourdoughstarter"):
+                _LOGGER.debug(
+                    "[SERVICE_POLL] %s starter: lastStateTime=%r starterMass=%r state=%r",
+                    device_id[:8], svc.get("lastStateTime"), fresh.get("starterMass"), fresh.get("state"),
+                )
             merged = dict(services.get(sid) or {})
             merged.update(fresh)
             if STATE_TIME_KEY not in fresh:
