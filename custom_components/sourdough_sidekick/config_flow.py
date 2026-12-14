@@ -8,16 +8,12 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.data_entry_flow import FlowResult
-from homeassistant.helpers import config_entry_oauth2_flow, selector
+from homeassistant.helpers import config_entry_oauth2_flow
 
 from .const import (
     DOMAIN,
     DEFAULT_OPTIONS,
     OPTION_SHOW_ALT_TEMPS,
-    OPTION_AUTO_EXPOSE,
-    OPTION_ENABLE_TELEGRAM,
-    OPTION_CONVERSATION_AGENT,
-    OPTION_TELEGRAM_CHAT_IDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -77,76 +73,12 @@ class SmartHQOptionsFlowHandler(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input: Dict[str, Any] | None = None) -> FlowResult:
         if user_input is not None:
-            # Normalize the optional agent selector (absent => empty string).
-            data = dict(user_input)
-            data.setdefault(OPTION_CONVERSATION_AGENT, "")
-            return self.async_create_entry(title="", data=data)
+            return self.async_create_entry(title="", data=user_input)
 
         opts = {**DEFAULT_OPTIONS, **(self.entry.options or {})}
-        schema_dict: Dict[Any, Any] = {
-            vol.Optional(
-                OPTION_SHOW_ALT_TEMPS,
-                default=opts[OPTION_SHOW_ALT_TEMPS],
-            ): bool,
-            vol.Optional(
-                OPTION_AUTO_EXPOSE,
-                default=opts[OPTION_AUTO_EXPOSE],
-            ): bool,
-            vol.Optional(
-                OPTION_ENABLE_TELEGRAM,
-                default=opts[OPTION_ENABLE_TELEGRAM],
-            ): bool,
-        }
-        # The conversation-agent selector is optional; default only if set.
-        # Convenience: if the user has not chosen one yet but exactly one
-        # conversation agent exists, pre-select it so they don't have to.
-        agent_default = opts.get(OPTION_CONVERSATION_AGENT) or ""
-        if not agent_default:
-            from .llm_messaging import async_list_conversation_agents
-
-            agents = async_list_conversation_agents(self.hass)
-            if len(agents) == 1:
-                agent_default = agents[0]
-        agent_key = (
-            vol.Optional(OPTION_CONVERSATION_AGENT, default=agent_default)
-            if agent_default
-            else vol.Optional(OPTION_CONVERSATION_AGENT)
-        )
-        schema_dict[agent_key] = selector.EntitySelector(
-            selector.EntitySelectorConfig(domain="conversation")
-        )
-        schema_dict[
-            vol.Optional(
-                OPTION_TELEGRAM_CHAT_IDS,
-                default=opts[OPTION_TELEGRAM_CHAT_IDS],
-            )
-        ] = str
-
         return self.async_show_form(
             step_id="init",
-            data_schema=vol.Schema(schema_dict),
-            description_placeholders={"setup_status": self._setup_status()},
+            data_schema=vol.Schema({
+                vol.Optional(OPTION_SHOW_ALT_TEMPS, default=opts[OPTION_SHOW_ALT_TEMPS]): bool,
+            }),
         )
-
-    def _setup_status(self) -> str:
-        """Build a short prerequisite checklist shown above the options."""
-        from .llm_messaging import async_list_conversation_agents
-
-        agents = async_list_conversation_agents(self.hass)
-        has_telegram = any(
-            e.domain == "telegram_bot"
-            for e in self.hass.config_entries.async_entries()
-        )
-        agent_line = (
-            f"✅ Conversation agent available ({len(agents)} found)."
-            if agents
-            else "⚠️ No conversation agent found. Add an OpenAI, Google or "
-            "other conversation integration first, then return here."
-        )
-        tg_line = (
-            "✅ Telegram bot integration installed."
-            if has_telegram
-            else "ℹ️ Telegram not installed. Only needed if you enable "
-            "Telegram control — add the **Telegram bot** integration."
-        )
-        return f"{agent_line}\n\n{tg_line}"

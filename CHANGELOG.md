@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.8.0
+
+Changes from the Home Assistant default-repository review.
+
+- **Credentials are never logged or shown.** The WebSocket URL carries the access token, so only its host is logged. HTTP debug logging no longer includes response bodies or query strings, error messages carry the HTTP status instead of response text, and connection-failure logs and the connection notification name the error type only. Removed unused legacy command code that referenced a token attribute.
+- **Removed the assistant convenience layer.** The integration no longer exposes its entities to Assist on every start (exposure is your choice in Settings > Voice assistants), no longer adds its LLM API to another integration's conversation agent, and the Telegram bridge is gone. The related options were removed; the options flow keeps only alternative temperature units.
+- **Removed the `create_completion_automation` LLM tool**, which wrote model-generated automations to `automations.yaml`.
+- **Fixed the LLM API prompt and tool descriptions** to use the real tool names (`sourdough_sidekick_*`), and documented the optional LLM API and Assist use in the README.
+
 ## 1.7.2
 
 - **Last Feed** also detects feeds from the starter amount going up, not just from the status changing to "feeding". The cloud does not always push the short "feeding" status (a Dec 9 feed was missed), but the new starter amount always arrives; the feed is timed by the cloud's own timestamp for that change when available. A status change and an amount change within two hours count as one feed, and a drop in the amount (starter removed by hand) is not a feed.

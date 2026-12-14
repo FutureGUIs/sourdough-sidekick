@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from .api import SmartHQApi
+from .api import SmartHQApi, describe_error, safe_host
 from .dispatcher import SIGNAL_DEVICE_UPDATED
 from .service_registry import POWER_USAGE_SERVICE, THERMOSTAT_SERVICE
 from .sidekick import STATE_TIME_KEY
@@ -81,9 +81,6 @@ class SmartHQWebsocket:
 
     async def _runner(self) -> None:
         """Main WebSocket connection loop with reconnection logic."""
-        # Prepare debug file
-        debug_file = "/config/smarthq_ws_debug.log"
-        
         backoff = 1
         consecutive_failures = 0
         max_retries = 3
@@ -92,7 +89,8 @@ class SmartHQWebsocket:
         while not self._stopped.is_set():
             try:
                 endpoint = await self._api.async_get_websocket_endpoint()
-                _LOGGER.info("Connecting SmartHQ WS -> %s", endpoint)
+                # The endpoint URL carries the access token: log the host only.
+                _LOGGER.info("Connecting SmartHQ WS -> %s", safe_host(endpoint))
 
                 async with self._session.ws_connect(endpoint, heartbeat=PING_IDLE_SECONDS) as ws:
                     self._ws = ws
@@ -124,7 +122,7 @@ class SmartHQWebsocket:
                                 _LOGGER.debug("[WS_RECV_RAW] %s", json.dumps(payload, indent=2))
                                 await self._on_message(payload)
                             except Exception as e:
-                                _LOGGER.debug("WS message parse error: %s data=%s", e, msg.data)
+                                _LOGGER.debug("WS message handling error: %s", describe_error(e))
                         elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
                             raise aiohttp.ClientError(str(msg))
 
@@ -146,7 +144,7 @@ class SmartHQWebsocket:
                 if consecutive_failures >= max_retries and not notified_failure:
                     error_msg = (
                         f"SmartHQ WebSocket connection failed {consecutive_failures} times.\n\n"
-                        f"Last error: {str(e)}\n\n"
+                        f"Last error: {describe_error(e)}\n\n"
                         f"Please check:\n"
                         f"- Internet connection\n"
                         f"- SmartHQ service status\n"
@@ -159,7 +157,7 @@ class SmartHQWebsocket:
                     _LOGGER.error(
                         "SmartHQ WS: %d consecutive failures. Will keep retrying in the "
                         "background. Last error: %s",
-                        consecutive_failures, e
+                        consecutive_failures, describe_error(e)
                     )
 
                     # Send persistent notification to Home Assistant UI (once per outage)
@@ -180,7 +178,7 @@ class SmartHQWebsocket:
 
                 _LOGGER.warning(
                     "WS error (attempt %d): %s; reconnect in %s sec",
-                    consecutive_failures, e, backoff
+                    consecutive_failures, describe_error(e), backoff
                 )
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60)
