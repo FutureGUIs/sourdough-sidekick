@@ -12,7 +12,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN
+from .entity import store
 
 TO_REDACT = {
     "access_token",
@@ -54,10 +54,8 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
     """Return redacted diagnostics for a config entry."""
-    bucket = (hass.data.get(DOMAIN) or {}).get(entry.entry_id) or {}
-    store = bucket.get("store") or {}
     devices = [
-        _device_summary(dev) for dev in store.values() if isinstance(dev, dict)
+        _device_summary(dev) for dev in store(hass, entry).values() if isinstance(dev, dict)
     ]
     return {
         "entry": {"title": entry.title, "options": dict(entry.options)},

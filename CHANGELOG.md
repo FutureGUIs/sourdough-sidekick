@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.9.1
+
+Fixes from a code review after the 1.9.0 refactor.
+
+- **Timers no longer drop out every few minutes.** The firmware entities polled every 5 minutes and replaced the Sidekick's stored state with raw cloud data, losing the time each timer reading was taken. Crock Full At, Goal Reached At and the countdowns could go unknown until the next push. The firmware entities now share the 10-minute refresh (they still poll while an install runs), and every refresh merges instead of replacing.
+- **Other appliances are fully ignored.** Live pushes for other SmartHQ devices on the account were still added to the integration's data and showed up in the Assist/AI tools, diagnostics and the settings refresh.
+- **Fixed the temperature offset in Celsius.** The offset was converted like a temperature (−10 °F became −23 °C) instead of a difference (−6 °C), so the options and the values sent were wrong when the Sidekick is set to Celsius.
+- **Fixed new alert types being added from a worker thread** when they first arrive.
+- **Sign-in problems now ask you to re-authenticate.** A rejected or unrefreshable token on the live connection starts the re-authentication flow instead of retrying forever, and setup failures caused by credentials are reported as such.
+- **Notification switches report failures** instead of silently snapping back. Setting changes only try updates on the setting's own URL and stop on real errors.
+- **Ambient temperature always reports °F** and Home Assistant converts it to your display unit. Its unit no longer flips when the Sidekick's unit setting changes, which disrupted long-term statistics.
+- A failed settings fetch at startup now retries setup instead of starting without the notification switches.
+- The integration can be added once per Home Assistant instance.
+- REST requests have a 30-second timeout; network errors are reported consistently.
+- Internal: per-entry data moved to `entry.runtime_data`, one shared device-info and data-access module, the setting/timer refresh is a scheduled interval, unloading only cleans up after the platforms unload, and unused appliance code paths were removed. 16 new tests cover these fixes.
+
 ## 1.9.0
 
 **Sourdough Sidekick only.** The integration now supports only the Sourdough Sidekick; other SmartHQ appliances on the account are ignored and get no devices or entities. It also includes the follow-up sweep for the same kinds of issues raised in the default-repository review.

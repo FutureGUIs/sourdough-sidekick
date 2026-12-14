@@ -1,98 +1,81 @@
+"""Initial load of the account's Sourdough Sidekicks."""
 from __future__ import annotations
-import logging
-from typing import Any, Dict
 
+import logging
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .const import DOMAIN
 from .api import SmartHQApi
+from .errors import SmartHQError, describe_error, is_auth_error
+from .const import DOMAIN
 from .sidekick import SIDEKICK_DEVICE_TYPE, is_sidekick
 
 _LOGGER = logging.getLogger(__name__)
 
-_AUTH_ERROR_CODES = ("401", "403", "invalid_grant", "invalid_token", "unauthorized")
 
+class SmartHQCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Loads each Sidekick once at setup; the WebSocket keeps it live afterwards."""
 
-def _is_auth_error(err: Exception) -> bool:
-    """Return True if the exception indicates an authentication failure."""
-    msg = str(err).lower()
-    return any(code in msg for code in _AUTH_ERROR_CODES)
-
-
-class SmartHQCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
-    """Keep SmartHQ data fresh (presence / settings / device snapshot)."""
-
-    def __init__(self, hass: HomeAssistant, api: SmartHQApi) -> None:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, api: SmartHQApi) -> None:
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=entry,
             name=DOMAIN,
             update_interval=None,
         )
         self.api = api
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch data from API."""
         try:
-            devices = await self.api.async_list_devices()
-        except Exception as err:
-            if _is_auth_error(err):
-                raise ConfigEntryAuthFailed(f"Authentication failed: {err}") from err
-            _LOGGER.error("Failed to list devices: %s", err)
-            raise UpdateFailed(f"Failed to list devices: {err}")
+            return await self._load()
+        except SmartHQError as err:
+            if is_auth_error(err):
+                raise ConfigEntryAuthFailed("SmartHQ rejected the account credentials") from err
+            raise UpdateFailed(f"SmartHQ request failed: {err}") from err
 
-        result = {}
-        for dev in devices:
+    async def _load(self) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for dev in await self.api.async_list_devices():
             did = str(dev.get("id") or dev.get("deviceId") or "")
             if not did:
                 continue
-            # This integration supports only the Sourdough Sidekick; other
-            # SmartHQ appliances on the account are ignored.
+            # Only the Sourdough Sidekick is supported; other SmartHQ
+            # appliances on the account are ignored.
             listed_type = dev.get("deviceType")
             if listed_type and listed_type != SIDEKICK_DEVICE_TYPE:
                 _LOGGER.debug("Skipping non-Sidekick SmartHQ device %s (%s)", did[:8], listed_type)
                 continue
 
-            try:
-                # GET /v2/device/{did} - full response including services
-                item = await self.api.async_get_device_item(did)
-                if not is_sidekick(item):
-                    _LOGGER.debug("Skipping non-Sidekick SmartHQ device %s", did[:8])
-                    continue
-                
-                # Settings
-                settings = await self.api.get_device_settings(did)
-                
-                # Presence (optional)
-                try:
-                    presence = await self.api.async_get_presence(did)
-                except Exception:
-                    presence = {}
-
-                result[did] = {
-                    "info": {
-                        "id": did,
-                        "nickname": dev.get("nickname") or dev.get("name"),
-                        "model": dev.get("model"),
-                        "deviceType": dev.get("deviceType"),
-                        "firmwareRevision": dev.get("firmwareRevision"),
-                    },
-                    "item": item,  # includes services array
-                    "settings": settings,
-                    "presence": presence,
-                }
-                
-                _LOGGER.debug(
-                    "Loaded device %s: services=%d settings=%d",
-                    did,
-                    len(item.get("services", [])),
-                    len(settings)
-                )
-
-            except Exception as err:
-                _LOGGER.warning("Failed to load device %s: %s", did, err)
+            item = await self.api.async_get_device_item(did)
+            if not is_sidekick(item):
+                _LOGGER.debug("Skipping non-Sidekick SmartHQ device %s", did[:8])
                 continue
+            settings = await self.api.get_device_settings(did)
+            try:
+                presence = await self.api.async_get_presence(did)
+            except SmartHQError as err:
+                _LOGGER.debug("Presence unavailable for %s: %s", did[:8], describe_error(err))
+                presence = {}
 
+            result[did] = {
+                "info": {
+                    "id": did,
+                    "nickname": dev.get("nickname") or dev.get("name"),
+                    "model": dev.get("model"),
+                    "deviceType": dev.get("deviceType"),
+                    "firmwareRevision": dev.get("firmwareRevision"),
+                },
+                "item": item,
+                "settings": settings,
+                "presence": presence,
+            }
+            _LOGGER.debug(
+                "Loaded Sidekick %s: services=%d settings=%d",
+                did[:8], len(item.get("services", [])), len(settings),
+            )
         return result

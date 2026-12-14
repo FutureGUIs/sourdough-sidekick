@@ -33,19 +33,15 @@ _ONLINE_VALUES = {"online", "connected", "available", "1", "true"}
 
 
 def _iter_appliances(hass: HomeAssistant):
-    """Yield (entry_id, bucket, device_id, device) for every SmartHQ appliance."""
-    root = hass.data.get(DOMAIN, {})
-    if not isinstance(root, dict):
-        return
-    for entry_id, bucket in root.items():
-        if not isinstance(bucket, dict):
-            continue
-        store = bucket.get("store")
+    """Yield (entry_id, bucket, device_id, device) for every loaded Sidekick."""
+    for entry in hass.config_entries.async_loaded_entries(DOMAIN):
+        bucket = getattr(entry, "runtime_data", None)
+        store = bucket.get("store") if isinstance(bucket, dict) else None
         if not isinstance(store, dict):
             continue
         for device_id, device in store.items():
             if isinstance(device, dict) and isinstance(device.get("info"), dict):
-                yield entry_id, bucket, device_id, device
+                yield entry.entry_id, bucket, device_id, device
 
 
 def _is_online(device: dict[str, Any]) -> bool:
@@ -113,9 +109,7 @@ def _summarize_services(device: dict[str, Any]) -> list[dict[str, Any]]:
     return summary
 
 
-# Domains that can be controlled through standard HA services. climate /
-# water_heater are intentionally left to the built-in Assist API, which already
-# handles their richer service schemas.
+# The Sidekick's controllable entity domains (its settings).
 _CONTROLLABLE_DOMAINS = {"select", "switch"}
 
 

@@ -1,31 +1,44 @@
+"""SmartHQ WebSocket client: live service, alert, presence and setting pushes."""
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
 import logging
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Iterable
 
 import aiohttp
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
-from .api import SmartHQApi, describe_error, safe_host
+from .errors import describe_error, is_auth_error, safe_host
+from .const import DOMAIN
 from .dispatcher import SIGNAL_DEVICE_UPDATED
 from .sidekick import STATE_TIME_KEY
 
+if TYPE_CHECKING:
+    from .api import SmartHQApi
+
 _LOGGER = logging.getLogger(__name__)
 
-PING_IDLE_SECONDS = 60
-_CONNECTION_ISSUE = "websocket_unavailable"
+HEARTBEAT_SECONDS = 60
 RESUBSCRIBE_SECONDS = 300
+MAX_BACKOFF_SECONDS = 60
+# Consecutive failed connections before a repair issue is raised.
+ISSUE_AFTER_FAILURES = 3
+CONNECTION_ISSUE = "websocket_unavailable"
+ALERT_EVENT = f"{DOMAIN}_alert"
+_ALERT_PREFIX = "cloud.smarthq.alert."
+# Body fields a device#setting push may carry the new value in.
+_SETTING_VALUE_KEYS = ("current", "enabled", "value", "ruleEnabled")
 
 
-def _iter_service_items(container: Any) -> Iterable[Dict[str, Any]]:
-    """Safely extract service items from services payload."""
+def _iter_service_items(container: Any) -> Iterable[dict[str, Any]]:
+    """Service items from a push's `services` field (a list, or a dict of lists)."""
     if isinstance(container, list):
         yield from (x for x in container if isinstance(x, dict))
         return
@@ -36,185 +49,166 @@ def _iter_service_items(container: Any) -> Iterable[Dict[str, Any]]:
                 yield from (x for x in val if isinstance(x, dict))
 
 
-def _extract_service_tuple(item: Dict[str, Any]) -> Tuple[str, str, str, Dict[str, Any]] | None:
-    """Extract (sid, stype, dom, state) from item."""
+def service_state_from_push(item: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """(service id, store state) for one pushed service item, or None."""
     sid = str(item.get("serviceId") or "")
     if not sid:
         return None
-    stype = str(item.get("serviceType") or "")
-    dom = str(item.get("domainType") or "")
-    state = item.get("state") or {}
-    state = state if isinstance(state, dict) else {}
-    return sid, stype, dom, state
+    state = item.get("state")
+    state = dict(state) if isinstance(state, dict) else {}
+    # Metadata used to send commands and to recognise the service later.
+    state["serviceType"] = str(item.get("serviceType") or "")
+    state["domainType"] = str(item.get("domainType") or "")
+    if "serviceDeviceType" in item:
+        state["serviceDeviceType"] = item["serviceDeviceType"]
+    # Anchor for cycle timers: when this reading was valid. Only re-anchor
+    # when the push carries the reading itself, so a partial update cannot
+    # shift an older secondsRemaining.
+    if item.get("lastStateTime"):
+        state[STATE_TIME_KEY] = item["lastStateTime"]
+    elif "secondsRemaining" in state:
+        state[STATE_TIME_KEY] = dt_util.utcnow().isoformat()
+    return sid, state
 
 
 class SmartHQWebsocket:
-    """SmartHQ WebSocket client."""
+    """Keeps the store live for the Sidekicks loaded at setup.
 
-    def __init__(self, hass: HomeAssistant, *, api: SmartHQApi, device_ids: List[str], store: Dict[str, Any]) -> None:
+    Pushes for any other device on the account are ignored: the account-wide
+    subscription also delivers other SmartHQ appliances.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        *,
+        entry: ConfigEntry,
+        api: SmartHQApi,
+        store: dict[str, Any],
+        device_ids: list[str],
+    ) -> None:
         self.hass = hass
+        self._entry = entry
         self._api = api
-        # Keep the caller's dict even when empty so both sides share one store.
-        self._store = store if store is not None else {}
-        incoming = set(device_ids or [])
-        known_in_store = {k for k, v in (self._store or {}).items() if isinstance(v, dict)}
-        self._device_ids = set(incoming or known_in_store)
-        self._session: Optional[aiohttp.ClientSession] = None
-        self._task: Optional[asyncio.Task] = None
-        self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
+        self._store = store
+        self._device_ids = frozenset(device_ids)
+        self._session: aiohttp.ClientSession | None = None
+        self._task: asyncio.Task | None = None
         self._stopped = asyncio.Event()
 
     async def start(self) -> None:
-        """Start the WebSocket connection on Home Assistant's shared HTTP session."""
+        """Start the connection on Home Assistant's shared HTTP session."""
         self._session = async_get_clientsession(self.hass)
-        self._task = self.hass.async_create_background_task(
-            self._runner(), "sourdough_sidekick_websocket"
+        self._task = self._entry.async_create_background_task(
+            self.hass, self._runner(), f"{DOMAIN}_websocket"
         )
 
     async def stop(self) -> None:
-        """Stop the WebSocket connection."""
+        """Stop the connection. The shared session belongs to Home Assistant."""
         self._stopped.set()
         if self._task:
             self._task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._task
-        if self._ws:
-            with contextlib.suppress(Exception):
-                await self._ws.close()
-        # The shared session belongs to Home Assistant; never close it here.
         self._session = None
 
+    def _notify(self, device_id: str) -> None:
+        async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=device_id))
+
     async def _runner(self) -> None:
-        """Main WebSocket connection loop with reconnection logic."""
+        """Connect, listen and reconnect with backoff until stopped."""
         backoff = 1
-        consecutive_failures = 0
-        max_retries = 3
-        notified_failure = False
-        
+        failures = 0
+        issue_raised = False
+
         while not self._stopped.is_set():
             try:
                 endpoint = await self._api.async_get_websocket_endpoint()
                 # The endpoint URL carries the access token: log the host only.
                 _LOGGER.debug("Connecting SmartHQ WS -> %s", safe_host(endpoint))
-
-                async with self._session.ws_connect(endpoint, heartbeat=PING_IDLE_SECONDS) as ws:
-                    self._ws = ws
+                async with self._session.ws_connect(endpoint, heartbeat=HEARTBEAT_SECONDS) as ws:
                     _LOGGER.debug("SmartHQ WS connected")
-                    if notified_failure:
-                        ir.async_delete_issue(self.hass, "sourdough_sidekick", _CONNECTION_ISSUE)
+                    if issue_raised:
+                        ir.async_delete_issue(self.hass, DOMAIN, CONNECTION_ISSUE)
+                        issue_raised = False
                     backoff = 1
-                    consecutive_failures = 0  # Reset on successful connection
-                    notified_failure = False
-
-                    await self._subscribe_all(ws)
-
-                    loop = asyncio.get_event_loop()
-                    last_activity = loop.time()
-                    last_subscribe = last_activity
-
-                    async for msg in ws:
-                        now = loop.time()
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            last_activity = now
-                            try:
-                                payload = json.loads(msg.data)
-
-                                _LOGGER.debug("[WS_RECV_RAW] %s", json.dumps(payload, indent=2))
-                                await self._on_message(payload)
-                            except Exception as e:
-                                _LOGGER.debug("WS message handling error: %s", describe_error(e))
-                        elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
-                            raise aiohttp.ClientError(str(msg))
-
-                        if now - last_activity > PING_IDLE_SECONDS:
-                            with contextlib.suppress(Exception):
-                                await ws.send_json({"kind": "websocket#ping", "action": "ping"})
-                            last_activity = now
-
-                        if now - last_subscribe > RESUBSCRIBE_SECONDS:
-                            with contextlib.suppress(Exception):
-                                await self._subscribe_all(ws)
-                            last_subscribe = now
-
+                    failures = 0
+                    await self._listen(ws)
             except asyncio.CancelledError:
-                break
-            except Exception as e:
-                consecutive_failures += 1
-
-                if consecutive_failures >= max_retries and not notified_failure:
+                raise
+            except Exception as err:  # noqa: BLE001 - reconnect on any failure
+                if is_auth_error(err):
+                    # Retrying cannot fix rejected credentials: ask for sign-in.
+                    _LOGGER.warning("SmartHQ rejected the account credentials; re-authentication needed")
+                    self._entry.async_start_reauth(self.hass)
+                    return
+                failures += 1
+                if failures >= ISSUE_AFTER_FAILURES and not issue_raised:
                     _LOGGER.error(
-                        "SmartHQ WS: %d consecutive failures. Will keep retrying in the "
-                        "background. Last error: %s",
-                        consecutive_failures, describe_error(e)
+                        "SmartHQ WS: %d consecutive failures; still retrying. Last error: %s",
+                        failures, describe_error(err),
                     )
-                    # A repair issue (once per outage), removed on reconnect.
                     ir.async_create_issue(
                         self.hass,
-                        "sourdough_sidekick",
-                        _CONNECTION_ISSUE,
+                        DOMAIN,
+                        CONNECTION_ISSUE,
                         is_fixable=False,
                         severity=ir.IssueSeverity.WARNING,
-                        translation_key=_CONNECTION_ISSUE,
+                        translation_key=CONNECTION_ISSUE,
                         translation_placeholders={
-                            "failures": str(consecutive_failures),
-                            "error": describe_error(e),
+                            "failures": str(failures),
+                            "error": describe_error(err),
                         },
                     )
-                    notified_failure = True
-
-                _LOGGER.warning(
-                    "WS error (attempt %d): %s; reconnect in %s sec",
-                    consecutive_failures, describe_error(e), backoff
+                    issue_raised = True
+                _LOGGER.debug(
+                    "SmartHQ WS error (attempt %d): %s; reconnecting in %s s",
+                    failures, describe_error(err), backoff,
                 )
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 60)
-            finally:
-                self._ws = None
+                backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
+
+    async def _listen(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        loop = asyncio.get_running_loop()
+        await self._subscribe_all(ws)
+        last_subscribe = loop.time()
+        async for msg in ws:
+            if msg.type == aiohttp.WSMsgType.TEXT:
+                try:
+                    payload = json.loads(msg.data)
+                except ValueError:
+                    _LOGGER.debug("Ignoring non-JSON WS message")
+                    continue
+                if isinstance(payload, dict):
+                    self._on_message(payload)
+            elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                raise aiohttp.ClientError(f"WebSocket closed ({msg.type.name})")
+            # Subscriptions lapse server-side; refresh them while traffic flows.
+            if loop.time() - last_subscribe > RESUBSCRIBE_SECONDS:
+                await self._subscribe_all(ws)
+                last_subscribe = loop.time()
+        raise aiohttp.ClientError("WebSocket closed by server")
 
     async def _subscribe_all(self, ws: aiohttp.ClientWebSocketResponse) -> None:
-        """Subscribe to pubsub for account and all devices (strictly follow documentation)."""
-        # Global subscription (page 2 Account Pubsub structure in docs)
-        global_sub = {
+        """Account-wide pubsub, plus one per Sidekick (per the SmartHQ docs)."""
+        await ws.send_json({
             "kind": "websocket#pubsub",
             "action": "pubsub",
             "pubsub": True,
             "services": True,
             "presence": False,
-            "alerts": True
-        }
-        _LOGGER.debug("[SUBSCRIBE] Sending global subscription (FIXED): %s", json.dumps(global_sub, indent=2))
-        await ws.send_json(global_sub)
-        await asyncio.sleep(0.5)  # Wait for server response (increased)
-        
-        # Device-specific subscription (page 2 Device Pubsub structure in docs)
-        for idx, did in enumerate(self._device_ids, 1):
-            device_sub = {
+            "alerts": True,
+        })
+        for did in self._device_ids:
+            await ws.send_json({
                 "kind": "websocket#pubsub",
                 "action": "pubsub",
                 "deviceId": did,
                 "services": True,
                 "presence": False,
-                "alerts": True
-            }
-            _LOGGER.debug(
-                "[SUBSCRIBE] Sending device subscription %d/%d (FIXED): deviceId=%s",
-                idx,
-                len(self._device_ids),
-                did[:8]
-            )
-            _LOGGER.debug("[SUBSCRIBE] Device sub payload: %s", json.dumps(device_sub, indent=2))
-            await ws.send_json(device_sub)
-            await asyncio.sleep(0.5)  # Wait for server response (increased)
-        
-        _LOGGER.debug("[SUBSCRIBE] ✓ All subscriptions sent (%d devices), waiting for ACKs...", len(self._device_ids))
-
-    
-    def _check_device_ready_for_commands(self, device_id: str, service_type: str = "") -> Tuple[bool, str]:
-        """The Sidekick accepts setting changes whenever it is online."""
-        presence = (self._store.get(device_id, {}).get("presence") or {}).get("presence", "UNKNOWN")
-        if presence != "ONLINE":
-            return False, f"Device is {presence}"
-        return True, ""
+                "alerts": True,
+            })
+        _LOGGER.debug("[SUBSCRIBE] Sent subscriptions for %d Sidekick(s)", len(self._device_ids))
 
     async def async_send_service_command(
         self,
@@ -223,522 +217,129 @@ class SmartHQWebsocket:
         command_type: str,
         command_params: dict | None = None,
     ) -> None:
-        """Send a generic service command via the REST API.
-
-        Args:
-            device_id:      The target appliance's device ID.
-            service:        The full service object from coordinator data
-                            (must contain serviceType, domainType, serviceDeviceType).
-            command_type:   The commandType string (e.g. "cloud.smarthq.command.toggle.set").
-            command_params: Additional command parameters merged into the command body.
-        """
+        """Send a command for one of the device's services via the REST API."""
         service_type = service.get("serviceType", "")
-        domain_type = service.get("domainType", "")
         service_device_type = service.get("serviceDeviceType", "")
-
-        if not service_type:
-            raise ValueError("service must contain a non-empty 'serviceType'")
-        if not service_device_type:
-            raise ValueError("service must contain a non-empty 'serviceDeviceType'")
-
-        _LOGGER.debug(
-            "[SERVICE_CMD] device=%s serviceType=%s domain=%s commandType=%s params=%s",
-            device_id[:8],
-            service_type,
-            domain_type,
-            command_type,
-            command_params,
+        if not service_type or not service_device_type:
+            raise ValueError("Service metadata is incomplete; cannot send the command")
+        await self._api.async_send_command(
+            device_id=device_id,
+            service_type=service_type,
+            domain_type=service.get("domainType", ""),
+            service_device_type=service_device_type,
+            command={"commandType": command_type, **(command_params or {})},
         )
 
-        command: dict = {"commandType": command_type, **(command_params or {})}
+    # ------------------------------------------------------------------
+    # Message handling
+    # ------------------------------------------------------------------
 
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.debug("[SERVICE_CMD] ✓ Command sent successfully")
-        except Exception as err:
-            _LOGGER.error("[SERVICE_CMD] ✗ Failed: %s", err, exc_info=True)
-            raise
-
-
-    async def async_set_mode(self, device_id: str, service_id: str, mode_token: str) -> None:
-        """Send mode change command via REST API."""
-        _LOGGER.debug("[MODE_CMD] device=%s service=%s -> mode=%s", device_id[:8], service_id[:8], mode_token)
-        
-        # Get service metadata first to determine type
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType", "cloud.smarthq.service.mode")
-        domain_type = service_meta.get("domainType", "")
-        service_device_type = service_meta.get("serviceDeviceType", "")
-        
-        # Check device state with service type context
-        is_ready, reason = self._check_device_ready_for_commands(device_id, service_type)
-        if not is_ready:
-            _LOGGER.error("[MODE_CMD] Device not ready: %s - aborting command", reason)
-            raise RuntimeError(f"Device not ready: {reason}")
-        
-        presence_info = self._store.get(device_id, {}).get("presence", {})
-        
-        # Validate metadata - critical fields must not be empty
-        if not service_type:
-            _LOGGER.error("[MODE_CMD] CRITICAL: serviceType is empty! metadata: serviceType=%s, serviceDeviceType=%s, domainType=%s", service_type, service_device_type, domain_type)
-            raise ValueError("serviceType cannot be empty")
-        if not service_device_type:
-            _LOGGER.error("[MODE_CMD] CRITICAL: serviceDeviceType is empty! metadata: serviceType=%s, serviceDeviceType=%s, domainType=%s", service_type, service_device_type, domain_type)
-            raise ValueError("serviceDeviceType cannot be empty")
-        
-        _LOGGER.debug(
-            "[MODE_CMD_STATE] Sending command with device state:\n"
-            "  ServiceType: %s\n"
-            "  ServiceDeviceType: %s\n"
-            "  DomainType: %s\n"
-            "  Presence: %s",
-            service_type,
-            service_device_type,
-            domain_type,
-            presence_info.get("presence", "UNKNOWN"),
-        )
-        
-        # Build command dict
-        command = {
-            "commandType": "cloud.smarthq.command.mode.set",
-            "mode": mode_token
-        }
-        
-        try:
-            # Send via REST API
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            
-            # Optimistic update
-            snap = self._store.get(device_id, {}).get("snapshot", {})
-            services = snap.get("services", {})
-            if service_id in services:
-                services[service_id]["mode"] = mode_token
-                # Update on state based on mode
-                mode_str = str(mode_token).lower()
-                services[service_id]["on"] = mode_str.endswith(".on") or "on" in mode_str
-                _LOGGER.debug(
-                    "[MODE_CMD] Optimistic update: service %s mode=%s",
-                    service_id[:8],
-                    mode_token,
-                )
-            
-            _LOGGER.debug("[MODE_CMD] ✓ Command sent successfully")
-            
-        except Exception as e:
-            _LOGGER.error("[MODE_CMD] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-
-    def _get_service_metadata(self, device_id: str, service_id: str) -> Dict[str, Any]:
-        """Extract service metadata from store for command construction."""
-        dev_data = self._store.get(device_id, {})
-        snap = dev_data.get("snapshot", {})
-        info = dev_data.get("info", {})
-        
-        # 1. First, search directly in services array of raw data (most accurate)
-        raw_item = snap.get("raw", {})
-        if isinstance(raw_item, dict):
-            # raw_item itself could be a service update
-            if raw_item.get("serviceId") == service_id:
-                result = {
-                    "serviceType": raw_item.get("serviceType", ""),
-                    "domainType": raw_item.get("domainType", ""),
-                    "serviceDeviceType": raw_item.get("serviceDeviceType", info.get("deviceType", "")),
-                }
-                _LOGGER.debug(
-                    "[METADATA] Found via raw_item direct match (case 1): %s",
-                    json.dumps(result, indent=2)
-                )
-                return result
-            
-            # Search services array
-            if "services" in raw_item:
-                for svc in raw_item.get("services", []):
-                    if svc.get("serviceId") == service_id:
-                        result = {
-                            "serviceType": svc.get("serviceType", ""),
-                            "domainType": svc.get("domainType", ""),
-                            "serviceDeviceType": svc.get("serviceDeviceType", info.get("deviceType", "")),
-                        }
-                        _LOGGER.debug(
-                            "[METADATA] Found via raw services array (case 1b): %s",
-                            json.dumps(result, indent=2)
-                        )
-                        return result
-        
-        # 2. Check metadata in services dictionary (meta saved during update)
-        services = snap.get("services", {})
-        if service_id in services:
-            svc_state = services[service_id]
-            if "serviceType" in svc_state or "domainType" in svc_state:
-                result = {
-                    "serviceType": svc_state.get("serviceType", ""),
-                    "domainType": svc_state.get("domainType", ""),
-                    "serviceDeviceType": svc_state.get("serviceDeviceType", info.get("deviceType", "")),
-                }
-                _LOGGER.debug(
-                    "[METADATA] Found via services dict (case 2): %s",
-                    json.dumps(result, indent=2)
-                )
-                return result
-        
-        # 3. Reverse infer from index
-        index = snap.get("index", {})
-        for (stype, dtype), sid in index.items():
-            if sid == service_id:
-                # serviceDeviceType must be fetched directly from services!
-                svc_state = services.get(service_id, {})
-                service_device_type = svc_state.get("serviceDeviceType", "")
-                
-                parent_device_type = info.get("deviceType", "")
-                
-                # Fallback: use parent deviceType if serviceDeviceType is missing
-                if not service_device_type:
-                    _LOGGER.warning(
-                        "[METADATA] serviceDeviceType missing, using parent deviceType: %s",
-                        parent_device_type
-                    )
-                    service_device_type = parent_device_type
-                
-                result = {
-                    "serviceType": stype,
-                    "domainType": dtype,
-                    "serviceDeviceType": service_device_type,
-                }
-                _LOGGER.debug(
-                    "[METADATA] Found via index (case 3): %s",
-                    json.dumps(result, indent=2)
-                )
-                return result
-        
-        # 4. Final fallback
-        _LOGGER.warning(
-            "[METADATA] No metadata found for service %s/%s, returning empty fallback",
-            device_id[:8],
-            service_id[:8]
-        )
-        return {
-            "serviceType": "",
-            "domainType": "",
-            "serviceDeviceType": info.get("deviceType", ""),
-        }
-
-
-    async def _on_message(self, payload: Dict[str, Any]) -> None:
-        """Apply events to store and notify entities."""
-        kind = str(payload.get("kind") or "")
-
-        # ===== Log kind of all messages =====
-        _LOGGER.debug("[WS_RECV] kind=%s, keys=%s", kind, list(payload.keys()))
-        # ==================================
-        
-        # Handle subscription confirmation (ACK) - websocket#pubsub with success
-        if kind == "websocket#pubsub" and "success" in payload:
-            success = payload.get("success", False)
-            device_id = payload.get("deviceId")
-            
-            if device_id:
-                _LOGGER.debug(
-                    "[SUBSCRIBE_ACK] ✓ Device subscription confirmed: deviceId=%s, success=%s",
-                    device_id[:8] if device_id else "N/A",
-                    success
-                )
-            else:
-                _LOGGER.debug("[SUBSCRIBE_ACK] ✓ Global subscription confirmed: success=%s", success)
-            
-            return
-        
-        # Command API response (websocket#api)
-        if kind == "websocket#api":
-            cmd_id = payload.get("id")
-            code = payload.get("code")
-            body = payload.get("body", {})
-            
-            # Handle error responses
-            if code >= 400:
-                error_kind = body.get("kind", "")
-                error_msg = body.get("message", "")
-                error_reason = body.get("reason", "")
-                
-                _LOGGER.error(
-                    "[COMMAND_ERROR] id=%s, code=%s, kind=%s, message=%s, reason=%s",
-                    cmd_id,
-                    code,
-                    error_kind,
-                    error_msg,
-                    error_reason
-                )
-                return
-            
-            success = body.get("success", False)
-            outcome = body.get("outcome", "")
-            
-            _LOGGER.debug(
-                "[COMMAND_RESPONSE] id=%s, code=%s, success=%s, outcome=%s",
-                cmd_id,
-                code,
-                success,
-                outcome
-            )
-            
-            return
-        
-        # Handle general ACK (websocket#ack)
-        if kind == "websocket#ack" or "ack" in kind.lower():
-            msg_id = payload.get("id") or payload.get("messageId")
-            success = payload.get("success", True)
-            action = payload.get("action")
-            
-            _LOGGER.debug("[WS_ACK] Command acknowledged: id=%s, action=%s, success=%s", msg_id, action, success)
-            
-            return
-        
-        # Handle error
-        if "error" in kind.lower() or "error" in payload:
-            error_msg = payload.get("error") or payload.get("message") or payload
-            _LOGGER.error("[WS_ERROR] Server error: %s", json.dumps(error_msg, indent=2))
-            return
-        
-        # Handle ACK
-        if kind == "websocket#ack" or "ack" in kind.lower():
-            _LOGGER.debug("[WS_ACK] Command acknowledged: %s", payload.get("id"))
-            return
-        
-        # Extract device ID
+    @staticmethod
+    def _device_id_of(payload: dict[str, Any]) -> str | None:
         did = (
-            payload.get("deviceId") 
+            payload.get("deviceId")
             or payload.get("device_id")
             or (payload.get("item") or {}).get("deviceId")
             or (payload.get("body") or {}).get("deviceId")
         )
-        
-        if did:
-            did = str(did)
-            if did not in self._device_ids:
-                self._device_ids.add(did)
-                _LOGGER.debug("Learned new deviceId: %s", did)
+        return str(did) if did else None
 
-        # Handle command outcome (timeout detection)
-        if kind == "pubsub#command" and "outcome" in payload:
-            outcome = payload.get("outcome", "")
-            correlation_id = payload.get("correlationId", "N/A")
-            command_type = payload.get("command", {}).get("commandType", "unknown")
-            service_type = payload.get("serviceType", "")
-            domain_type = payload.get("domainType", "")
-            
+    def _on_message(self, payload: dict[str, Any]) -> None:
+        """Apply one push to the store and notify that device's entities."""
+        kind = str(payload.get("kind") or "")
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug("[WS_RECV] kind=%s keys=%s", kind, sorted(payload))
+
+        if kind in ("websocket#pubsub", "websocket#api") or "ack" in kind.lower():
+            if kind == "websocket#api" and isinstance(payload.get("code"), int) and payload["code"] >= 400:
+                body = payload.get("body") or {}
+                _LOGGER.warning(
+                    "SmartHQ command error: code=%s kind=%s reason=%s",
+                    payload["code"], body.get("kind"), body.get("reason"),
+                )
+            return
+        if "error" in kind.lower():
+            _LOGGER.warning("SmartHQ WS error message: kind=%s", kind)
+            return
+
+        did = self._device_id_of(payload)
+        if did is None or did not in self._device_ids:
+            return  # Another appliance on the account (or not device-specific).
+        dev = self._store.setdefault(did, {})
+
+        if kind == "pubsub#command":
+            outcome = str(payload.get("outcome") or "")
             if "timeout" in outcome.lower():
-                # Timeout occurred - log device state
-                _LOGGER.error(
-                    "[COMMAND_TIMEOUT] Command failed after 20s\n"
-                    "  Device: %s\n"
-                    "  Command: %s\n"
-                    "  Service: %s\n"
-                    "  Domain: %s\n"
-                    "  CorrelationId: %s",
-                    did[:8] if did else "N/A",
-                    command_type,
-                    service_type,
-                    domain_type,
-                    correlation_id
-                )
-                
-                # Additional logging of device state info
-                if did:
-                    presence = (self._store.get(did, {}).get("presence") or {}).get("presence", "UNKNOWN")
-                    _LOGGER.error("[COMMAND_TIMEOUT_STATE] Device presence when timeout occurred: %s", presence)
-            else:
-                _LOGGER.debug(
-                    "[COMMAND_OUTCOME] Command completed: %s (correlation=%s)",
-                    outcome,
-                    correlation_id[:8] if len(correlation_id) > 8 else correlation_id
+                _LOGGER.warning(
+                    "Sidekick %s did not confirm command %s (outcome %s)",
+                    did[:8], (payload.get("command") or {}).get("commandType", "unknown"), outcome,
                 )
             return
-        
-        # Handle alert
-        if kind.startswith("publish#alert") or "alert" in kind.lower():
-            body = payload.get("body") or payload.get("item") or payload
-            alert_type = body.get("alertType") or body.get("type")
-            
-            if did and isinstance(alert_type, str) and alert_type.startswith("cloud.smarthq.alert."):
-                dev = self._store.setdefault(did, {})
-                alerts = dev.setdefault("alerts", {})
-                
-                is_clear = "clear" in kind.lower() or body.get("cleared") is True
-                
-                alerts[alert_type] = {
-                    "last_ts": body.get("timestamp") or payload.get("timestamp"),
-                    "message": body.get("message") or body.get("title") or "",
-                    "raw": body,
-                    "active": not is_clear,
-                }
-                
-                _LOGGER.debug("[ALERT] %s: %s (active=%s)", did[:8], alert_type, not is_clear)
-                async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=did))
 
-                # Publish to HA Event Bus so automations can react
-                self.hass.bus.async_fire(
-                    "sourdough_sidekick_alert",
-                    {
-                        "device_id": did,
-                        "alert_type": alert_type,
-                        "active": not is_clear,
-                        "data": body,
-                    },
-                )
-                return
-
-        # Handle presence
-        if "presence" in payload and did:
-            dev = self._store.setdefault(did, {})
-            pres = payload.get("presence")
-            dev["presence"] = pres if isinstance(pres, dict) else {"status": pres}
-            _LOGGER.debug("[PRESENCE] %s: %s", did[:8], dev["presence"])
-            async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=did))
+        if "alert" in kind.lower():
+            self._on_alert(did, dev, kind, payload)
             return
 
-        # Handle settings update
-        if kind == "device#setting" or "setting" in kind.lower():
-            _LOGGER.debug("[SETTING_RECV] kind=%s, payload=%s", kind, json.dumps(payload, indent=2))
-            body = payload.get("body") or payload.get("item") or payload
-            setting_id = body.get("id") or body.get("ruleId") or body.get("settingId")
-            
-            if did and setting_id:
-                dev = self._store.setdefault(did, {})
-                settings = dev.setdefault("settings", [])
-                
-                # Find and update the setting
-                updated = False
-                for s in settings:
-                    if s.get("id") == setting_id:
-                        # Update current value
-                        if "current" in body:
-                            s["current"] = body["current"]
-                            updated = True
-                        elif "enabled" in body:
-                            s["current"] = body["enabled"]
-                            updated = True
-                        elif "value" in body:
-                            s["current"] = body["value"]
-                            updated = True
-                        elif "ruleEnabled" in body:
-                            s["current"] = body["ruleEnabled"]
-                            updated = True
-                        break
-                
-                if updated:
-                    _LOGGER.debug("[SETTING_UPDATE] %s: setting %s = %s", did[:8], setting_id[:8], body.get("current", body.get("enabled", body.get("value", body.get("ruleEnabled")))))
-                    async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=did))
-                else:
-                    _LOGGER.debug("[SETTING_UPDATE] %s: setting %s not found in store", did[:8], setting_id)
+        if "presence" in payload:
+            presence = payload["presence"]
+            dev["presence"] = presence if isinstance(presence, dict) else {"presence": presence}
+            self._notify(did)
+            return
+
+        if "setting" in kind.lower():
+            self._on_setting(did, dev, payload)
+            return
+
+        self._on_services(did, dev, kind, payload)
+
+    def _on_alert(self, did: str, dev: dict[str, Any], kind: str, payload: dict[str, Any]) -> None:
+        body = payload.get("body") or payload.get("item") or payload
+        alert_type = body.get("alertType") or body.get("type")
+        if not (isinstance(alert_type, str) and alert_type.startswith(_ALERT_PREFIX)):
+            return
+        active = not ("clear" in kind.lower() or body.get("cleared") is True)
+        dev.setdefault("alerts", {})[alert_type] = {
+            "last_ts": body.get("timestamp") or payload.get("timestamp"),
+            "message": body.get("message") or body.get("title") or "",
+            "raw": body,
+            "active": active,
+        }
+        _LOGGER.debug("[ALERT] %s: %s (active=%s)", did[:8], alert_type, active)
+        self._notify(did)
+        self.hass.bus.async_fire(
+            ALERT_EVENT,
+            {"device_id": did, "alert_type": alert_type, "active": active, "data": body},
+        )
+
+    def _on_setting(self, did: str, dev: dict[str, Any], payload: dict[str, Any]) -> None:
+        body = payload.get("body") or payload.get("item") or payload
+        setting_id = body.get("id") or body.get("ruleId") or body.get("settingId")
+        key = next((k for k in _SETTING_VALUE_KEYS if k in body), None)
+        if not setting_id or key is None:
+            return
+        for setting in dev.get("settings") or []:
+            if setting.get("id") == setting_id:
+                setting["current"] = body[key]
+                _LOGGER.debug("[SETTING_UPDATE] %s: %s = %s", did[:8], setting_id, body[key])
+                self._notify(did)
                 return
 
-        # Handle service update
-        changed = False
-        svc_states: Dict[str, Dict[str, Any]] = {}
-        index: Dict[tuple, str] = {}
-
-        # When multiple services come at once
+    def _on_services(self, did: str, dev: dict[str, Any], kind: str, payload: dict[str, Any]) -> None:
         if "services" in payload:
-            for item in _iter_service_items(payload.get("services")):
-                tup = _extract_service_tuple(item)
-                if not tup:
-                    continue
-                sid, stype, dom, state = tup
-                
-                # Preserve metadata in state (used when sending commands)
-                state["serviceType"] = stype
-                state["domainType"] = dom
-                if "serviceDeviceType" in item:
-                    state["serviceDeviceType"] = item["serviceDeviceType"]
-                # Anchor for cycle timers: when this reading was valid. Only
-                # re-anchor when the push carries the reading itself, so a
-                # partial update cannot shift an older secondsRemaining.
-                if item.get("lastStateTime"):
-                    state[STATE_TIME_KEY] = item["lastStateTime"]
-                elif "secondsRemaining" in state:
-                    state[STATE_TIME_KEY] = dt_util.utcnow().isoformat()
-                
-                svc_states[sid] = state
-                if stype and dom:
-                    index[(stype, dom)] = sid
-                changed = True
-
-        # Single service update
-        if not changed and ("serviceId" in payload or kind == "publish#service-state"):
-            item = payload.get("item") or payload
-            tup = _extract_service_tuple(item)
-            if tup:
-                sid, stype, dom, state = tup
-                
-                # Preserve metadata in state
-                state["serviceType"] = stype
-                state["domainType"] = dom
-                if "serviceDeviceType" in item:
-                    state["serviceDeviceType"] = item["serviceDeviceType"]
-                # Anchor for cycle timers: when this reading was valid. Only
-                # re-anchor when the push carries the reading itself, so a
-                # partial update cannot shift an older secondsRemaining.
-                if item.get("lastStateTime"):
-                    state[STATE_TIME_KEY] = item["lastStateTime"]
-                elif "secondsRemaining" in state:
-                    state[STATE_TIME_KEY] = dt_util.utcnow().isoformat()
-                
-                svc_states[sid] = state
-                if stype and dom:
-                    index[(stype, dom)] = sid
-                changed = True
-                if not did:
-                    did = item.get("deviceId")
-
-        # Update store and send signal
-        if changed and did:
-            dev = self._store.setdefault(did, {})
-            snap = dev.setdefault("snapshot", {"raw": {}, "services": {}, "index": {}})
-            
-            # Save raw data (preserve metadata)
-            snap["raw"] = payload
-            
-            # Normalize state
-            for sid, st in list(svc_states.items()):
-                if not isinstance(st, dict):
-                    continue
-                
-                # Convert enabled → on
-                if "enabled" in st:
-                    st["on"] = bool(st["enabled"])
-                
-                # Infer on state from mode value
-                if "mode" in st:
-                    m = str(st["mode"]).lower()
-                    st["on"] = st.get("on", m.endswith(".on") or m in ("on", "enabled", "1", "true"))
-
-            # Update existing service state (merge)
-            cur_services = snap.setdefault("services", {})
-            for sid, st in svc_states.items():
-                base = dict(cur_services.get(sid) or {})
-                base.update(st)
-                cur_services[sid] = base
-            
-            # Update index
-            cur_index = snap.setdefault("index", {})
-            cur_index.update(index)
-            
-            _LOGGER.debug("[SERVICE_UPDATE] %s: %d services updated", did[:8], len(svc_states))
-            async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=did))
+            items = list(_iter_service_items(payload["services"]))
+        elif "serviceId" in payload or kind == "publish#service-state":
+            items = [payload.get("item") or payload]
+        else:
             return
-
-        # Log other messages
-        if kind and did:
-            _LOGGER.debug("[WS_MESSAGE] %s kind=%s", did[:8], kind)
+        updates = [u for u in (service_state_from_push(i) for i in items) if u]
+        if not updates:
+            return
+        snap = dev.setdefault("snapshot", {"raw": {}, "services": {}, "index": {}})
+        services = snap.setdefault("services", {})
+        index = snap.setdefault("index", {})
+        for sid, state in updates:
+            services[sid] = {**(services.get(sid) or {}), **state}
+            if state["serviceType"] and state["domainType"]:
+                index[(state["serviceType"], state["domainType"])] = sid
+        _LOGGER.debug("[SERVICE_UPDATE] %s: %d service(s) updated", did[:8], len(updates))
+        self._notify(did)

@@ -1,16 +1,19 @@
+"""SmartHQ cloud REST client used by the Sourdough Sidekick integration."""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import re
-from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional
+
+import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .errors import SmartHQAuthError, SmartHQError, describe_error, safe_url
 from .const import (
+    API_BASE,
     DEVICES_URL,
     DEVICE_PRESENCE_URL,
     DEVICE_SETTINGS_URL,
@@ -19,49 +22,18 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-
-class SmartHQError(Exception):
-    """API error wrapper. Messages never include credentials or response bodies."""
-
-    def __init__(self, message: str, status: int | None = None) -> None:
-        super().__init__(message)
-        self.status = status
-
-
-_SECRET_PARAM_RE = re.compile(r"((?:access_|refresh_|id_)?token|code|secret|password)=[^&\s\"']+", re.IGNORECASE)
-_BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
+# (HTTP method, body field) combinations tried for a setting update.
+_SETTING_ATTEMPTS: tuple[tuple[str, str], ...] = (
+    ("PUT", "current"),
+    ("PATCH", "current"),
+    ("PUT", "ruleEnabled"),
+    ("PATCH", "ruleEnabled"),
+    ("PATCH", "enabled"),
+    ("PATCH", "value"),
+)
 
 
-def redact(text: Any) -> str:
-    """Strip tokens and other credentials from text before logging it."""
-    text = _SECRET_PARAM_RE.sub(r"\1=REDACTED", str(text))
-    return _BEARER_RE.sub(r"\1REDACTED", text)
-
-
-def safe_url(url: str) -> str:
-    """scheme://host/path without the query string (which can carry tokens)."""
-    try:
-        parts = urlsplit(str(url))
-    except ValueError:
-        return "<url>"
-    return f"{parts.scheme}://{parts.hostname or ''}{parts.path}"
-
-
-def safe_host(url: str) -> str:
-    try:
-        return urlsplit(str(url)).hostname or "<unknown host>"
-    except ValueError:
-        return "<unknown host>"
-
-
-def describe_error(err: BaseException) -> str:
-    """Error type plus HTTP status when known; never the message text.
-
-    aiohttp exceptions embed the request URL, and the SmartHQ WebSocket URL
-    carries the access token in its query string.
-    """
-    status = getattr(err, "status", None)
-    return f"{type(err).__name__} (HTTP {status})" if status else type(err).__name__
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
 def _is_2xx(status: int) -> bool:
@@ -80,18 +52,18 @@ async def _gather_limited(coros, limit: int = 4):
 
 
 class SmartHQApi:
-    """Thin wrapper around SmartHQ Digital Twin (Client) API."""
+    """Thin wrapper around the SmartHQ Digital Twin (Client) API."""
 
     def __init__(self, hass: HomeAssistant, entry) -> None:
         self.hass = hass
         self.entry = entry
         self._oauth: config_entry_oauth2_flow.OAuth2Session | None = None
-        self._base_url = "https://client.mysmarthq.com"  # Add BASE URL
+        # Which body field the settings endpoint accepted (see async_set_setting).
+        self._setting_attempt: tuple[str, str] | None = None
 
     async def async_get_websocket_endpoint(self) -> str:
         """Return a per-user WebSocket URL (contains access_token)."""
-        url = "https://client.mysmarthq.com/v2/websocket"
-        data = await self._request_json("GET", url)
+        data = await self._request_json("GET", f"{API_BASE}/v2/websocket")
         ep = (data or {}).get("endpoint") if isinstance(data, dict) else None
         if not ep or not isinstance(ep, str):
             raise SmartHQError("Invalid websocket endpoint response")
@@ -113,24 +85,39 @@ class SmartHQApi:
     async def _request_json(self, method: str, url: str, **kwargs) -> Any:
         session = async_get_clientsession(self.hass)
         oauth = await self._oauth_session()
-        await oauth.async_ensure_token_valid()
+        try:
+            await oauth.async_ensure_token_valid()
+        except aiohttp.ClientResponseError as err:
+            # The token endpoint refused the refresh token (revoked/expired).
+            if 400 <= err.status < 500:
+                raise SmartHQAuthError("SmartHQ token refresh was rejected", status=err.status) from err
+            raise SmartHQError(f"SmartHQ token refresh failed: HTTP {err.status}", status=err.status) from err
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise SmartHQError(f"SmartHQ token refresh failed: {describe_error(err)}") from err
 
         headers = kwargs.pop("headers", {})
         headers["Authorization"] = f"Bearer {oauth.token['access_token']}"
         headers.setdefault("Accept", "application/json")
 
-        resp = await session.request(method, url, headers=headers, **kwargs)
-        text = await resp.text()
+        try:
+            async with session.request(
+                method, url, headers=headers, timeout=REQUEST_TIMEOUT, **kwargs
+            ) as resp:
+                status = resp.status
+                text = await resp.text()
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise SmartHQError(f"{method} {safe_url(url)} failed: {describe_error(err)}") from err
         # Never log bodies: the websocket endpoint response contains the
         # access token, and query strings can too.
-        _LOGGER.debug("SmartHQ HTTP %s %s -> %s (%d bytes)", method, safe_url(url), resp.status, len(text))
+        _LOGGER.debug("SmartHQ HTTP %s %s -> %s (%d bytes)", method, safe_url(url), status, len(text))
 
-        if not _is_2xx(resp.status):
-            raise SmartHQError(f"{method} {safe_url(url)} -> HTTP {resp.status}", status=resp.status)
-
+        if not _is_2xx(status):
+            raise SmartHQError(f"{method} {safe_url(url)} -> HTTP {status}", status=status)
+        if not text:
+            return {}
         try:
             return json.loads(text)
-        except Exception:
+        except ValueError:
             return text
 
     # ---------- Command API (REST) ----------
@@ -142,19 +129,10 @@ class SmartHQApi:
         service_device_type: str,
         command: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Send a command via REST API POST /v2/command.
-        
-        Args:
-            device_id: Device ID
-            service_type: e.g., 'cloud.smarthq.service.toggle'
-            domain_type: e.g., 'cloud.smarthq.domain.cooking'
-            service_device_type: e.g., 'cloud.smarthq.device.smoker'
-            command: Command dict with commandType and parameters
-        
-        Returns:
-            Response dict from the server
-        """
-        url = f"{self._base_url}/v2/command"
+        """POST /v2/command for one service, e.g. serviceType
+        cloud.smarthq.service.mode with domainType cloud.smarthq.domain.brightness.
+        Returns the server's response."""
+        url = f"{API_BASE}/v2/command"
         
         payload = {
             "kind": "service#command",
@@ -171,15 +149,9 @@ class SmartHQApi:
             service_type,
             command.get("commandType", "unknown"),
         )
-        _LOGGER.debug("[REST_CMD] Full payload: %s", json.dumps(payload, indent=2))
-        
-        try:
-            result = await self._request_json("POST", url, json=payload)
-            _LOGGER.debug("[REST_CMD] ✓ Command successful: %s", result)
-            return result
-        except SmartHQError as e:
-            _LOGGER.error("[REST_CMD] ✗ Command failed: %s", e)
-            raise
+        result = await self._request_json("POST", url, json=payload)
+        _LOGGER.debug("[REST_CMD] Command accepted: %s", command.get("commandType", "unknown"))
+        return result
 
     # ---------- List devices ----------
     async def async_list_devices(self) -> List[Dict[str, Any]]:
@@ -204,8 +176,8 @@ class SmartHQApi:
         try:
             data = await self._request_json("GET", url)
         except SmartHQError as e:
-            if " 403:" in str(e) or "403" in str(e):
-                _LOGGER.warning("Settings 403 for %s; skip", device_id)
+            if e.status == 403:
+                _LOGGER.debug("Settings not permitted for %s; skipping", device_id[:8])
                 return []
             raise
 
@@ -215,17 +187,6 @@ class SmartHQApi:
             return data.get("items") or data.get("settings") or data.get("data") or []
         return []
         
-    async def async_get_setting_detail(self, device_id: str, rule_id: str) -> dict:
-        """GET /v2/device/{deviceId}/setting/{ruleId} and return raw dict."""
-        url = DEVICE_SETTING_DETAIL_URL.format(device_id=device_id, rule_id=rule_id)
-        try:
-            data = await self._request_json("GET", url)
-        except SmartHQError as e:
-            _LOGGER.warning("get_setting_detail failed for %s/%s: %s", device_id, rule_id, e)
-            return {}
-        return data if isinstance(data, dict) else {}
-
-
     # ---------- Settings (detail + normalize) ----------
     async def get_device_settings(self, device_id: str) -> List[Dict[str, Any]]:
         summary = await self.async_get_settings(device_id)
@@ -247,11 +208,8 @@ class SmartHQApi:
             )
             for rid in rule_ids
         ]
-        try:
-            details = await _gather_limited(coros, limit=4)
-        except Exception as err:
-            _LOGGER.warning("Detail fetch failed for %s: %s", device_id, err)
-            return []
+        # A failure raises: returning [] here would make every switch vanish.
+        details = await _gather_limited(coros, limit=4)
 
         normalized: List[Dict[str, Any]] = []
         for rid, d in zip(rule_ids, details):
@@ -374,76 +332,37 @@ class SmartHQApi:
         return norm
 
 
-    async def async_set_setting(self, device_id: str, rule_id: str, enabled: bool) -> bool:
-        """
-        Toggle a boolean rule/setting. To absorb schema differences per tenant
-        try various variations sequentially and consider first 2xx response as success.
-        """
-        _LOGGER.debug("[API] Setting %s/%s to %s", device_id[:8], rule_id, enabled)
-        
-        def _body(variant: str) -> Dict[str, Any]:
-            base = {"kind": "device#setting"}
-            if variant == "current":
-                base["current"] = enabled
-            elif variant in ("ruleEnabled", "enabled", "value"):
-                base[variant] = enabled
-            elif variant == "payload_with_ruleId_ruleEnabled":
-                base.update({"ruleId": rule_id, "ruleEnabled": enabled})
-            elif variant == "payload_with_ruleId_enabled":
-                base.update({"ruleId": rule_id, "enabled": enabled})
-            elif variant == "payload_with_ruleId_value":
-                base.update({"ruleId": rule_id, "value": enabled})
-            return base
+    async def async_set_setting(self, device_id: str, rule_id: str, enabled: bool) -> None:
+        """Turn a boolean SmartHQ setting (notification rule) on or off.
 
-        attempts: list[tuple[str, str, str]] = [
-            ("PUT",   "/v2/device/{did}/setting/{rid}", "current"),
-            ("PATCH", "/v2/device/{did}/setting/{rid}", "current"),
-            ("PUT",   "/v2/device/{did}/setting/{rid}", "ruleEnabled"),
-            ("PATCH", "/v2/device/{did}/setting/{rid}", "ruleEnabled"),
-            ("POST",  "/v2/device/{did}/setting/{rid}", "ruleEnabled"),
-            ("PATCH", "/v2/device/{did}/setting/{rid}", "enabled"),
-            ("PATCH", "/v2/device/{did}/setting/{rid}", "value"),
-            ("POST",  "/v2/device/{did}/setting", "payload_with_ruleId_ruleEnabled"),
-            ("POST",  "/v2/device/{did}/setting", "payload_with_ruleId_enabled"),
-            ("POST",  "/v2/device/{did}/setting", "payload_with_ruleId_value"),
-        ]
+        SmartHQ does not document the update body, so the method and field
+        are tried in turn on the setting's own URL only; the first accepted
+        combination is reused. Only "wrong method" (405) and "wrong body"
+        (400) move on to the next attempt; any other error is final.
+        Raises SmartHQError when the setting could not be changed.
+        """
+        url = DEVICE_SETTING_DETAIL_URL.format(device_id=device_id, rule_id=rule_id)
+        attempts = list(_SETTING_ATTEMPTS)
+        if self._setting_attempt in attempts:
+            attempts.remove(self._setting_attempt)
+            attempts.insert(0, self._setting_attempt)
 
-        last_err: Exception | None = None
-        for method, url_fmt, variant in attempts:
-            url = "https://client.mysmarthq.com" + url_fmt.format(did=device_id, rid=rule_id)
-            body = _body(variant)
-            _LOGGER.debug("[API] Trying %s %s with body: %s", method, url, body)
+        last_err: SmartHQError | None = None
+        for method, field in attempts:
             try:
-                resp = await self._request_json(method, url, json=body)
-                _LOGGER.debug(
-                    "[API] ✓ Setting succeeded: %s %s (variant=%s) -> %s",
-                    method, url_fmt, variant, str(resp)[:200],
-                )
-                return True
-            except SmartHQError as e:
-                last_err = e
-                err_msg = str(e)
-                # 405 is method issue so try next, 400 is schema issue so try next variant
-                if "405" in err_msg or "Method Not Allowed" in err_msg:
-                    _LOGGER.debug("[API] Method not allowed, trying next: %s", err_msg)
-                elif "400" in err_msg:
-                    _LOGGER.debug("[API] Bad request (schema issue), trying next variant: %s", err_msg)
-                else:
-                    # 403, 404, 500 may be fatal but try next variant
-                    _LOGGER.warning("[API] Unexpected error: %s", err_msg)
-            except Exception as e:
-                last_err = e
-                _LOGGER.debug("[API] Network/parse error: %s", e)
+                await self._request_json(method, url, json={"kind": "device#setting", field: enabled})
+            except SmartHQError as err:
+                if err.status not in (400, 405):
+                    raise
+                last_err = err
+                _LOGGER.debug("[API] Setting update %s/%s not accepted (HTTP %s)", method, field, err.status)
+                continue
+            self._setting_attempt = (method, field)
+            _LOGGER.debug("[API] Setting %s set to %s via %s/%s", rule_id, enabled, method, field)
+            return
+        raise last_err or SmartHQError("SmartHQ did not accept the setting change")
 
-        if last_err:
-            _LOGGER.error(
-                "[API] ✗ All setting attempts failed for %s/%s=%s: %s",
-                device_id, rule_id, enabled, last_err,
-            )
-        return False
-    
-    
-    # Single device snapshot: contains services array and each service.state
+
     async def async_get_device_item(self, device_id: str) -> dict:
         url = f"{DEVICES_URL}/{device_id}"
         data = await self._request_json("GET", url)

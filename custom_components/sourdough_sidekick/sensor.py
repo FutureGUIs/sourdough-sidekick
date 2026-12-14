@@ -3,7 +3,7 @@ ambient temperature and Wi-Fi signal strength."""
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional
+from typing import List, Optional
 
 from homeassistant.components.sensor import (
     RestoreSensor,
@@ -29,7 +29,7 @@ import logging
 
 _LOGGER = logging.getLogger(__name__)
 
-from .const import DOMAIN, MANUFACTURER, DEFAULT_NAME
+from .const import DOMAIN
 from .sidekick import (
     STATE_TIME_KEY,
     estimate_next_feed,
@@ -58,6 +58,7 @@ from .sourdough import (
     field_value,
 )
 from .dispatcher import SIGNAL_DEVICE_UPDATED
+from .entity import bucket, device_info_for, device_name, snapshot_for, store
 from .service_registry import (
     TEMPERATURE_SERVICE,
     INTEGER_SERVICE,
@@ -73,84 +74,13 @@ from .service_registry import (
 _SELECT_MODE_DOMAINS = {"temperatureunits", "volume", "brightness"}
 
 
-# -------------------------
-# Helpers
-# -------------------------
-
-def _bucket(hass: HomeAssistant, entry: ConfigEntry) -> Dict[str, Any]:
-    return hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}
-
-def _store(hass: HomeAssistant, entry: ConfigEntry) -> Dict[str, Any]:
-    return _bucket(hass, entry).get("store") or {}
-
-def _dev_payload(hass: HomeAssistant, entry: ConfigEntry, device_id: str) -> Dict[str, Any]:
-    return _store(hass, entry).get(device_id) or {}
-
-def _snapshot_for(hass: HomeAssistant, entry: ConfigEntry, device_id: str) -> Dict[str, Any]:
-    return _dev_payload(hass, entry, device_id).get("snapshot") or {}
-
-def _device_info_for(hass: HomeAssistant, entry: ConfigEntry, device_id: str) -> Dict[str, Any]:
-    info = _dev_payload(hass, entry, device_id).get("info") or {}
-    name = info.get("nickname") or info.get("name") or DEFAULT_NAME
-    model = info.get("model") or info.get("deviceType") or ""
-    sw_version = info.get("firmwareRevision") or ""
-    return {
-        "identifiers": {(DOMAIN, device_id)},
-        "manufacturer": MANUFACTURER,
-        "name": name,
-        "model": model,
-        "sw_version": sw_version,
-    }
-
-def _device_temp_is_f(hass: HomeAssistant, entry: ConfigEntry, device_id: str) -> bool:
-    """Return True if the device's temperatureunits service is set to Fahrenheit.
-
-    Priority order:
-    1. hass.data temp-unit cache (set immediately when user changes Temperatureunits select)
-    2. WS snapshot (store) — real-time, populated after first WS update
-    3. coordinator.data — initial REST load
-    4. HA system unit fallback
-    """
-    # 1. Immediate cache (updated by SmartHQModeSelect when temperatureunits changes)
-    domain_data = hass.data.get(DOMAIN) or {}
-    entry_data = domain_data.get(entry.entry_id) or {}
-    temp_unit_cache: dict = entry_data.get("temp_unit_cache") or {}
-    if device_id in temp_unit_cache:
-        return temp_unit_cache[device_id]
-
-    # 2. WS snapshot (store) — real-time
-    snap = _snapshot_for(hass, entry, device_id)
-    for st in (snap.get("services") or {}).values():
-        if isinstance(st, dict):
-            dom = str(st.get("domainType") or "")
-            if "temperatureunits" in dom.lower():
-                mode = str(st.get("mode") or "")
-                return "fahrenheit" in mode.lower()
-
-    # 3. coordinator.data — initial REST load
-    bucket = _bucket(hass, entry)
-    coordinator = bucket.get("coordinator")
-    if coordinator and coordinator.data:
-        dev_data = coordinator.data.get(device_id) or {}
-        services_list = (dev_data.get("item") or {}).get("services") or []
-        for svc in services_list:
-            if isinstance(svc, dict):
-                dom = str(svc.get("domainType") or "")
-                if "temperatureunits" in dom.lower():
-                    mode = str((svc.get("state") or {}).get("mode") or "")
-                    return "fahrenheit" in mode.lower()
-
-    # 4. Fallback: HA system unit
-    return hass.config.units.temperature_unit == UnitOfTemperature.FAHRENHEIT
-
-
 def _camel_to_words(key: str) -> str:
     """Convert camelCase or snake_case key to Title Case words.
 
     Examples:
       runStatus           → "Run Status"
       secondsRemaining    → "Seconds Remaining"
-      laundryDrynessLevel → "Laundry Dryness Level"
+      starterMass         → "Starter Mass"
       versionCurrent      → "Version Current"
     """
     s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", key)
@@ -232,8 +162,8 @@ def _integer_units_to_ha(int_units: str) -> tuple:
 class SmartHQServiceSensor(SensorEntity):
     """Generic sensor that reads a single state key from the WS snapshot.
 
-    Created from coordinator.data service definitions; state values come from
-    the live WebSocket snapshot store (same as SmartHQSnapshotSensor).
+    Created from the device's service definitions; values come from the live
+    WebSocket snapshot store.
     """
 
     _attr_should_poll = False
@@ -281,7 +211,7 @@ class SmartHQServiceSensor(SensorEntity):
         self._attr_entity_registry_enabled_default = enabled_default
 
     def _get_state(self) -> dict:
-        snap = _snapshot_for(self.hass, self._entry, self._device_id)
+        snap = snapshot_for(self.hass, self._entry, self._device_id)
         services = snap.get("services") or {}
         return services.get(self._service_id) or {}
 
@@ -301,7 +231,7 @@ class SmartHQServiceSensor(SensorEntity):
 
     @property
     def device_info(self):
-        return _device_info_for(self.hass, self._entry, self._device_id)
+        return device_info_for(self.hass, self._entry, self._device_id)
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
@@ -319,15 +249,14 @@ class SmartHQServiceSensor(SensorEntity):
 
 
 class SmartHQTempSensor(SmartHQServiceSensor):
-    """Temperature sensor whose unit follows the device's temperatureunits setting.
+    """Ambient temperature. SmartHQ always reports Fahrenheit; Home Assistant
+    converts it to the user's display unit, so the native unit never changes
+    (a changing native unit would break long-term statistics)."""
 
-    A single entity is created per temperature service (replacing the old
-    separate °C / °F pair).  The sensor always reads the Fahrenheit snapshot
-    key and converts the value on-the-fly when the device is in Celsius mode.
-
-    For devices that don't send WS updates (e.g. Refrigerator), falls back to
-    the initial state from coordinator.data.
-    """
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfTemperature.FAHRENHEIT
+    _attr_suggested_display_precision = 1
 
     def __init__(
         self,
@@ -335,70 +264,19 @@ class SmartHQTempSensor(SmartHQServiceSensor):
         label: str, unique_id: str,
         translation_key: Optional[str] = None,
     ) -> None:
-        # Pass unit=None so SmartHQServiceSensor.__init__ does NOT set
-        # _attr_native_unit_of_measurement — our property must take priority.
         super().__init__(
             hass, entry, device_id, service_id, dev_name,
-            label, "fahrenheit",
-            None, None,  # device_class and unit: do NOT fix via _attr_
-            unique_id,
+            label, "fahrenheit", None, None, unique_id,
             translation_key=translation_key,
-        )
-
-    # The native unit tracks the device's own °F/°C setting and the value is
-    # converted to match, so the temperature device class is accurate and lets
-    # HA graph it and convert to the user's display unit.
-    _attr_device_class = SensorDeviceClass.TEMPERATURE
-    _attr_state_class = SensorStateClass.MEASUREMENT
-    _attr_suggested_display_precision = 1
-
-    def _get_state(self) -> dict:
-        """Return service state: WS snapshot first, then coordinator.data fallback."""
-        # 1. WS snapshot (real-time)
-        snap = _snapshot_for(self.hass, self._entry, self._device_id)
-        ws_st = (snap.get("services") or {}).get(self._service_id) or {}
-        if ws_st and "fahrenheit" in ws_st:
-            return ws_st
-        # 2. coordinator.data fallback (for devices with no WS updates, e.g. Refrigerator)
-        bucket = _bucket(self.hass, self._entry)
-        coordinator = bucket.get("coordinator")
-        if coordinator and coordinator.data:
-            dev_data = coordinator.data.get(self._device_id) or {}
-            services_list = (dev_data.get("item") or {}).get("services") or []
-            for svc in services_list:
-                if isinstance(svc, dict):
-                    sid = svc.get("id") or svc.get("serviceId") or ""
-                    if sid == self._service_id:
-                        return svc.get("state") or {}
-        return ws_st
-
-    @property
-    def native_unit_of_measurement(self) -> str:
-        return (
-            UnitOfTemperature.FAHRENHEIT
-            if _device_temp_is_f(self.hass, self._entry, self._device_id)
-            else UnitOfTemperature.CELSIUS
         )
 
     @property
     def native_value(self):
-        st = self._get_state()
-        raw = st.get("fahrenheit")
-        if raw is None:
-            return None
+        raw = self._get_state().get("fahrenheit")
         try:
-            f_val = float(raw)
+            return round(float(raw), 1) if raw is not None else None
         except (TypeError, ValueError):
-            return raw
-        if _device_temp_is_f(self.hass, self._entry, self._device_id):
-            return round(f_val, 1)
-        return round((f_val - 32) * 5 / 9, 1)
-
-    @property
-    def available(self) -> bool:
-        st = self._get_state()
-        return bool(st) and not st.get("disabled") and "fahrenheit" in st
-
+            return None
 
 
 class SmartHQSourdoughSensor(SmartHQServiceSensor):
@@ -542,7 +420,7 @@ _MODE_FIELD = next(f for f in SOURDOUGH_FIELDS if f.key == "mode")
 
 
 def _sidekick_main_state(hass, entry, device_id) -> dict:
-    services = (_snapshot_for(hass, entry, device_id).get("services") or {}).values()
+    services = (snapshot_for(hass, entry, device_id).get("services") or {}).values()
     return next((st for st in services if st.get("serviceType") == SOURDOUGHSTARTER_SERVICE), {})
 
 
@@ -559,7 +437,7 @@ class SmartHQLastFeedSensor(SmartHQServiceSensor, RestoreSensor):
     _prev_mass = None
 
     def _dev(self) -> dict:
-        return _store(self.hass, self._entry).setdefault(self._device_id, {})
+        return store(self.hass, self._entry).setdefault(self._device_id, {})
 
     async def async_added_to_hass(self) -> None:
         last = await self.async_get_last_sensor_data()
@@ -632,7 +510,7 @@ class SmartHQNextFeedSensor(SmartHQSidekickTimestampSensor):
     """Next feed: the cloud's feed timer when it runs, else an Auto-mode estimate."""
 
     def _feeds(self):
-        dev = _store(self.hass, self._entry).get(self._device_id) or {}
+        dev = store(self.hass, self._entry).get(self._device_id) or {}
         return dev.get(LAST_FEED_KEY), dev.get(PREVIOUS_FEED_KEY)
 
     def _estimate(self):
@@ -672,7 +550,6 @@ def _build_standard_sensors(
     dev_name: str,
     stype: str,
     existing_uids: set[str],
-    used_pairs: Optional[set] = None,
     service_config: Optional[dict] = None,
     service_domain: str = "",
     service_device_type: str = "",
@@ -691,8 +568,6 @@ def _build_standard_sensors(
                 service_config or {}, uid,
             ))
             existing_uids.add(uid)
-            if used_pairs is not None:
-                used_pairs.add((service_id, field.key))
         uid = make_unique_id(device_id, service_id, "sourdough_feeding_recipe")
         if uid not in existing_uids:
             entity = SmartHQFeedingRecipeSensor(
@@ -745,8 +620,6 @@ def _build_standard_sensors(
             entity._domain = service_domain
             result.append(entity)
             existing_uids.add(uid)
-            if used_pairs is not None:
-                used_pairs.add((service_id, key))
         target_label = timer_target_label(service_domain)
         uid = make_unique_id(device_id, service_id, "timer_target")
         if target_label and uid not in existing_uids:
@@ -769,8 +642,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     """Set up the Sidekick's sensors: starter status/mode/goal/recipe, feed and
     goal timing, ambient temperature and Wi-Fi signal strength."""
     entities: List[SensorEntity] = []
-    bucket = hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}
-    coordinator = bucket.get("coordinator")
+    coordinator = bucket(hass, entry).get("coordinator")
     existing_uids: set[str] = set()
 
     for device_id, device_item in ((coordinator.data or {}) if coordinator else {}).items():
@@ -778,8 +650,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         if not is_sidekick(item):
             continue
         info = device_item.get("info") or {}
-        dev_name = (info.get("nickname") or info.get("name")
-                    or item.get("nickname") or item.get("name") or DEFAULT_NAME)
+        dev_name = device_name(info)
 
         for svc in item.get("services") or []:
             if not isinstance(svc, dict):

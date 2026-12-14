@@ -15,6 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import EntityCategory
 
 from .const import DOMAIN
+from .entity import bucket, coordinator_item, device_info_for, snapshot_for, store
 from .sourdough import is_crock_presence, crock_present
 from .sidekick import is_sidekick
 from .dispatcher import SIGNAL_DEVICE_UPDATED
@@ -26,26 +27,13 @@ from .service_registry import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _bucket(hass: HomeAssistant, entry: ConfigEntry) -> Dict[str, Any]:
-    return hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}
-
-
-def _store(hass: HomeAssistant, entry: ConfigEntry) -> Dict[str, Any]:
-    return _bucket(hass, entry).get("store") or {}
-
-
 def _known_devices(hass: HomeAssistant, entry: ConfigEntry) -> List[str]:
-    return list(_store(hass, entry).keys())
-
-
-def _device_item(hass: HomeAssistant, entry: ConfigEntry, did: str) -> Dict[str, Any]:
-    coord = (hass.data.get(DOMAIN, {}).get(entry.entry_id) or {}).get("coordinator")
-    return ((coord.data or {}).get(did) or {}).get("item") or {} if coord else {}
+    return list(store(hass, entry).keys())
 
 
 def _preregistered_alerts(hass: HomeAssistant, entry: ConfigEntry, did: str) -> Iterable[str]:
     """Alerts to create before any is received: the types the Sidekick advertises."""
-    item = _device_item(hass, entry, did)
+    item = coordinator_item(hass, entry, did)
     if not is_sidekick(item):
         return []
     return [t for t in item.get("alertTypes") or [] if isinstance(t, str) and t.startswith("cloud.smarthq.alert.")]
@@ -64,7 +52,7 @@ def _remove_foreign_alerts(hass: HomeAssistant, entry: ConfigEntry) -> None:
     registry = er.async_get(hass)
     foreign: set[str] = set()
     for did in _known_devices(hass, entry):
-        item = _device_item(hass, entry, did)
+        item = coordinator_item(hass, entry, did)
         if not is_sidekick(item):
             continue
         keep = set(_preregistered_alerts(hass, entry, did)) | set(_iter_alert_tokens(hass, entry, did))
@@ -76,26 +64,10 @@ def _remove_foreign_alerts(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 def _iter_alert_tokens(hass: HomeAssistant, entry: ConfigEntry, did: str) -> Iterable[str]:
-    alerts = (_store(hass, entry).get(did) or {}).get("alerts") or {}
+    alerts = (store(hass, entry).get(did) or {}).get("alerts") or {}
     for token in alerts.keys():
         if isinstance(token, str) and token.startswith("cloud.smarthq.alert."):
             yield token
-
-
-def _dev_payload(hass: HomeAssistant, entry: ConfigEntry, device_id: str) -> Dict[str, Any]:
-    """Get device payload from store."""
-    return _store(hass, entry).get(device_id) or {}
-
-
-def _device_info_for(hass: HomeAssistant, entry: ConfigEntry, device_id: str) -> Dict[str, Any]:
-    """Build device_info for a given deviceId."""
-    info = _dev_payload(hass, entry, device_id).get("info") or {}
-    return {
-        "identifiers": {(DOMAIN, device_id)},
-        "name": info.get("nickname") or info.get("model") or device_id[:8],
-        "manufacturer": "GE Appliances",
-        "model": info.get("model"),
-    }
 
 
 async def async_setup_entry(
@@ -106,8 +78,7 @@ async def async_setup_entry(
     Alerts: one entity per alert type the Sidekick advertises, plus any other
     alert that arrives over the WebSocket later.
     """
-    store = _store(hass, entry)
-    if not store:
+    if not store(hass, entry):
         return
 
     created: set[str] = set()
@@ -127,7 +98,7 @@ async def async_setup_entry(
         entities += _new_alerts(did, _iter_alert_tokens(hass, entry, did))
     _remove_foreign_alerts(hass, entry)
 
-    coordinator = _bucket(hass, entry).get("coordinator")
+    coordinator = bucket(hass, entry).get("coordinator")
     for device_id, device_item in ((coordinator.data or {}) if coordinator else {}).items():
         item = device_item.get("item") or {}
         if not is_sidekick(item):
@@ -143,7 +114,7 @@ async def async_setup_entry(
                     ))
 
     if entities:
-        async_add_entities(entities, update_before_add=True)
+        async_add_entities(entities)
 
     @callback
     def _on_device_update(device_id: str) -> None:
@@ -153,12 +124,19 @@ async def async_setup_entry(
             _LOGGER.debug("[ALERT_ENTITIES] add %d for %s", len(new_list), device_id[:8])
             async_add_entities(new_list)
 
+    def _listener(device_id: str):
+        # A @callback runs in the event loop; a plain function or lambda
+        # would be run in a worker thread by the dispatcher.
+        @callback
+        def _updated() -> None:
+            _on_device_update(device_id)
+
+        return _updated
+
     for device_id in _known_devices(hass, entry):
         entry.async_on_unload(
             async_dispatcher_connect(
-                hass,
-                SIGNAL_DEVICE_UPDATED.format(device_id=device_id),
-                lambda did=device_id: _on_device_update(did),
+                hass, SIGNAL_DEVICE_UPDATED.format(device_id=device_id), _listener(device_id)
             )
         )
 
@@ -187,7 +165,7 @@ class SmartHQAlertBinarySensor(BinarySensorEntity):
 
     def _get_alert(self) -> dict:
         return (
-            (_store(self.hass, self._entry).get(self._device_id) or {})
+            (store(self.hass, self._entry).get(self._device_id) or {})
             .get("alerts", {})
             .get(self._token)
         ) or {}
@@ -210,7 +188,7 @@ class SmartHQAlertBinarySensor(BinarySensorEntity):
 
     @property
     def device_info(self):
-        return _device_info_for(self.hass, self._entry, self._device_id)
+        return device_info_for(self.hass, self._entry, self._device_id)
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
@@ -220,7 +198,6 @@ class SmartHQAlertBinarySensor(BinarySensorEntity):
                 self._signal_update,
             )
         )
-        self.async_write_ha_state()
 
     @callback
     def _signal_update(self) -> None:
@@ -228,18 +205,12 @@ class SmartHQAlertBinarySensor(BinarySensorEntity):
         self.async_write_ha_state()
 
 
-class SmartHQToggleProblemBinarySensor(BinarySensorEntity):
-    """Diagnostic binary sensor for a read-only toggle service (e.g. filter status).
-
-    Routed here instead of switch.py because the service has no
-    supportedCommands (CMD_TOGGLE_SET absent) — it can only be observed, not
-    controlled. `on` means the condition needs attention (e.g. filter cleaning
-    required).
-    """
+class SmartHQCrockPresenceSensor(BinarySensorEntity):
+    """Read-only crock presence; missing data stays unavailable."""
 
     _attr_should_poll = False
-    _attr_device_class = BinarySensorDeviceClass.PROBLEM
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:pot"
 
     def __init__(
         self,
@@ -258,21 +229,12 @@ class SmartHQToggleProblemBinarySensor(BinarySensorEntity):
         self._attr_unique_id = unique_id
 
     def _get_state(self) -> dict:
-        store = _store(self.hass, self._entry)
-        snap = (store.get(self._device_id) or {}).get("snapshot") or {}
-        return (snap.get("services") or {}).get(self._service_id) or {}
-
-    @property
-    def is_on(self) -> bool:
-        return bool(self._get_state().get("on"))
-
-    @property
-    def available(self) -> bool:
-        return bool(self._get_state())
+        services = snapshot_for(self.hass, self._entry, self._device_id).get("services") or {}
+        return services.get(self._service_id) or {}
 
     @property
     def device_info(self):
-        return _device_info_for(self.hass, self._entry, self._device_id)
+        return device_info_for(self.hass, self._entry, self._device_id)
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(
@@ -282,20 +244,10 @@ class SmartHQToggleProblemBinarySensor(BinarySensorEntity):
                 self._signal_update,
             )
         )
-        self.async_write_ha_state()
 
     @callback
     def _signal_update(self) -> None:
         self.async_write_ha_state()
-
-
-class SmartHQCrockPresenceSensor(SmartHQToggleProblemBinarySensor):
-    """Read-only crock presence; missing data stays unavailable."""
-
-    _attr_device_class = None
-    _attr_entity_category = None
-    _attr_has_entity_name = True
-    _attr_icon = "mdi:pot"
 
     @property
     def extra_state_attributes(self):
