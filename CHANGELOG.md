@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.9.2
+
+- **Notification switches:** tested on a real Sidekick, the SmartHQ cloud rejects every way of changing a notification setting. The correct request (`PUT` with `ruleEnabled`) returns a server error, and GE's own SmartHQ integration reports the same. The integration now sends only that one request instead of trying several formats, and a failed change shows "SmartHQ's cloud currently can't change notification settings; use the SmartHQ app". The switches still show each setting's current state and will work without changes if SmartHQ fixes the server.
+
 ## 1.9.1
 
 Fixes from a code review after the 1.9.0 refactor.

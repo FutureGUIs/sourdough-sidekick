@@ -66,7 +66,8 @@ class SmartHQSettingSwitch(SwitchEntity):
     """A SmartHQ notification setting (BOOLEAN rule) for the Sidekick.
 
     State comes from the store's settings list, refreshed every 10 minutes
-    and by WebSocket setting pushes. Changes go to the SmartHQ REST API.
+    and by WebSocket setting pushes. Changes go to the SmartHQ REST API,
+    which currently rejects them server-side (see api.async_set_setting).
     """
 
     _attr_should_poll = False
@@ -128,6 +129,11 @@ class SmartHQSettingSwitch(SwitchEntity):
         try:
             await self._api.async_set_setting(self._device_id, self._rule_id, value)
         except SmartHQError as err:
+            if err.status is not None and err.status >= 500:
+                raise HomeAssistantError(
+                    "SmartHQ's cloud currently can't change notification settings; "
+                    "use the SmartHQ app to change this one."
+                ) from err
             detail = f" (HTTP {err.status})" if err.status else ""
             raise HomeAssistantError(
                 f"SmartHQ did not accept the {self._title} notification change{detail}"

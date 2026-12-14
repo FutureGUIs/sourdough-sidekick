@@ -206,13 +206,12 @@ class TestWebsocketReauth(unittest.IsolatedAsyncioTestCase):
 
 
 class TestSettingUpdate(unittest.IsolatedAsyncioTestCase):
-    def make_api(self, outcomes):
+    def make_api(self, outcome):
         api = api_module.SmartHQApi(MagicMock(), MagicMock())
         calls = []
 
         async def request(method, url, **kwargs):
-            calls.append((method, next(iter(set(kwargs['json']) - {'kind'}))))
-            outcome = outcomes.pop(0)
+            calls.append((method, url, kwargs['json']))
             if isinstance(outcome, Exception):
                 raise outcome
             return outcome
@@ -220,25 +219,20 @@ class TestSettingUpdate(unittest.IsolatedAsyncioTestCase):
         api._request_json = request
         return api, calls
 
-    async def test_wrong_body_moves_on_and_success_is_remembered(self):
-        api, calls = self.make_api([errors.SmartHQError('bad', 400), {}, {}])
-        await api.async_set_setting('d', 'r', True)
-        self.assertEqual(calls, [('PUT', 'current'), ('PATCH', 'current')])
+    async def test_sends_one_schema_valid_put(self):
+        api, calls = self.make_api({})
         await api.async_set_setting('d', 'r', False)
-        self.assertEqual(calls[-1], ('PATCH', 'current'))
+        self.assertEqual(len(calls), 1)
+        method, url, body = calls[0]
+        self.assertEqual(method, 'PUT')
+        self.assertTrue(url.endswith('/v2/device/d/setting/r'))
+        self.assertEqual(body, {'kind': 'device#setting', 'ruleEnabled': False})
 
-    async def test_other_errors_stop_immediately(self):
-        api, calls = self.make_api([errors.SmartHQError('forbidden', 403)])
+    async def test_server_error_raises_without_retrying(self):
+        api, calls = self.make_api(errors.SmartHQError('server', 500))
         with self.assertRaises(errors.SmartHQError):
             await api.async_set_setting('d', 'r', True)
         self.assertEqual(len(calls), 1)
-
-    async def test_all_rejected_raises(self):
-        api, calls = self.make_api([errors.SmartHQError('bad', 400)] * 6)
-        with self.assertRaises(errors.SmartHQError):
-            await api.async_set_setting('d', 'r', True)
-        self.assertEqual(len(calls), 6)
-        self.assertTrue(all(url_method in ('PUT', 'PATCH') for url_method, _ in calls))
 
 
 class TestAuthErrors(unittest.TestCase):
