@@ -1,6 +1,4 @@
 """Portable logic tests and firmware entity tests with a mocked HA framework."""
-import asyncio
-import copy
 import importlib.util
 from pathlib import Path
 import sys

@@ -1,5 +1,4 @@
 from __future__ import annotations
-import asyncio
 import logging
 from typing import Any, Dict
 
@@ -9,7 +8,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import DOMAIN
 from .api import SmartHQApi
-from .service_registry import get_device_services, get_services_by_type  # noqa: F401
+from .sidekick import SIDEKICK_DEVICE_TYPE, is_sidekick
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,10 +48,19 @@ class SmartHQCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             did = str(dev.get("id") or dev.get("deviceId") or "")
             if not did:
                 continue
+            # This integration supports only the Sourdough Sidekick; other
+            # SmartHQ appliances on the account are ignored.
+            listed_type = dev.get("deviceType")
+            if listed_type and listed_type != SIDEKICK_DEVICE_TYPE:
+                _LOGGER.debug("Skipping non-Sidekick SmartHQ device %s (%s)", did[:8], listed_type)
+                continue
 
             try:
                 # GET /v2/device/{did} - full response including services
                 item = await self.api.async_get_device_item(did)
+                if not is_sidekick(item):
+                    _LOGGER.debug("Skipping non-Sidekick SmartHQ device %s", did[:8])
+                    continue
                 
                 # Settings
                 settings = await self.api.get_device_settings(did)

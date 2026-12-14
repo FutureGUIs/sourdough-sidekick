@@ -8,17 +8,19 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import aiohttp
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 
 from .api import SmartHQApi, describe_error, safe_host
 from .dispatcher import SIGNAL_DEVICE_UPDATED
-from .service_registry import POWER_USAGE_SERVICE, THERMOSTAT_SERVICE
 from .sidekick import STATE_TIME_KEY
 
 _LOGGER = logging.getLogger(__name__)
 
 PING_IDLE_SECONDS = 60
+_CONNECTION_ISSUE = "websocket_unavailable"
 RESUBSCRIBE_SECONDS = 300
 
 
@@ -52,7 +54,8 @@ class SmartHQWebsocket:
     def __init__(self, hass: HomeAssistant, *, api: SmartHQApi, device_ids: List[str], store: Dict[str, Any]) -> None:
         self.hass = hass
         self._api = api
-        self._store = store or {}
+        # Keep the caller's dict even when empty so both sides share one store.
+        self._store = store if store is not None else {}
         incoming = set(device_ids or [])
         known_in_store = {k for k, v in (self._store or {}).items() if isinstance(v, dict)}
         self._device_ids = set(incoming or known_in_store)
@@ -62,9 +65,11 @@ class SmartHQWebsocket:
         self._stopped = asyncio.Event()
 
     async def start(self) -> None:
-        """Start the WebSocket connection."""
-        self._session = aiohttp.ClientSession()
-        self._task = asyncio.create_task(self._runner())
+        """Start the WebSocket connection on Home Assistant's shared HTTP session."""
+        self._session = async_get_clientsession(self.hass)
+        self._task = self.hass.async_create_background_task(
+            self._runner(), "sourdough_sidekick_websocket"
+        )
 
     async def stop(self) -> None:
         """Stop the WebSocket connection."""
@@ -76,8 +81,8 @@ class SmartHQWebsocket:
         if self._ws:
             with contextlib.suppress(Exception):
                 await self._ws.close()
-        if self._session:
-            await self._session.close()
+        # The shared session belongs to Home Assistant; never close it here.
+        self._session = None
 
     async def _runner(self) -> None:
         """Main WebSocket connection loop with reconnection logic."""
@@ -90,18 +95,13 @@ class SmartHQWebsocket:
             try:
                 endpoint = await self._api.async_get_websocket_endpoint()
                 # The endpoint URL carries the access token: log the host only.
-                _LOGGER.info("Connecting SmartHQ WS -> %s", safe_host(endpoint))
+                _LOGGER.debug("Connecting SmartHQ WS -> %s", safe_host(endpoint))
 
                 async with self._session.ws_connect(endpoint, heartbeat=PING_IDLE_SECONDS) as ws:
                     self._ws = ws
-                    _LOGGER.info("SmartHQ WS connected")
+                    _LOGGER.debug("SmartHQ WS connected")
                     if notified_failure:
-                        with contextlib.suppress(Exception):
-                            await self.hass.services.async_call(
-                                "persistent_notification", "dismiss",
-                                {"notification_id": "sourdough_sidekick_websocket_failure"},
-                                blocking=False,
-                            )
+                        ir.async_delete_issue(self.hass, "sourdough_sidekick", _CONNECTION_ISSUE)
                     backoff = 1
                     consecutive_failures = 0  # Reset on successful connection
                     notified_failure = False
@@ -142,38 +142,24 @@ class SmartHQWebsocket:
                 consecutive_failures += 1
 
                 if consecutive_failures >= max_retries and not notified_failure:
-                    error_msg = (
-                        f"SmartHQ WebSocket connection failed {consecutive_failures} times.\n\n"
-                        f"Last error: {describe_error(e)}\n\n"
-                        f"Please check:\n"
-                        f"- Internet connection\n"
-                        f"- SmartHQ service status\n"
-                        f"- OAuth2 credentials validity\n\n"
-                        f"The integration will keep retrying in the background with "
-                        f"increasing delay (up to {60}s). This notification will not repeat "
-                        f"until the connection recovers."
-                    )
-
                     _LOGGER.error(
                         "SmartHQ WS: %d consecutive failures. Will keep retrying in the "
                         "background. Last error: %s",
                         consecutive_failures, describe_error(e)
                     )
-
-                    # Send persistent notification to Home Assistant UI (once per outage)
-                    try:
-                        await self.hass.services.async_call(
-                            "persistent_notification", "create",
-                            {
-                                "title": "⚠️ SmartHQ Connection Failed",
-                                "message": error_msg,
-                                "notification_id": "sourdough_sidekick_websocket_failure",
-                            },
-                            blocking=False,
-                        )
-                    except Exception as notification_error:
-                        _LOGGER.error("Failed to create notification: %s", notification_error)
-
+                    # A repair issue (once per outage), removed on reconnect.
+                    ir.async_create_issue(
+                        self.hass,
+                        "sourdough_sidekick",
+                        _CONNECTION_ISSUE,
+                        is_fixable=False,
+                        severity=ir.IssueSeverity.WARNING,
+                        translation_key=_CONNECTION_ISSUE,
+                        translation_placeholders={
+                            "failures": str(consecutive_failures),
+                            "error": describe_error(e),
+                        },
+                    )
                     notified_failure = True
 
                 _LOGGER.warning(
@@ -196,7 +182,7 @@ class SmartHQWebsocket:
             "presence": False,
             "alerts": True
         }
-        _LOGGER.info("[SUBSCRIBE] Sending global subscription (FIXED): %s", json.dumps(global_sub, indent=2))
+        _LOGGER.debug("[SUBSCRIBE] Sending global subscription (FIXED): %s", json.dumps(global_sub, indent=2))
         await ws.send_json(global_sub)
         await asyncio.sleep(0.5)  # Wait for server response (increased)
         
@@ -210,7 +196,7 @@ class SmartHQWebsocket:
                 "presence": False,
                 "alerts": True
             }
-            _LOGGER.info(
+            _LOGGER.debug(
                 "[SUBSCRIBE] Sending device subscription %d/%d (FIXED): deviceId=%s",
                 idx,
                 len(self._device_ids),
@@ -220,104 +206,14 @@ class SmartHQWebsocket:
             await ws.send_json(device_sub)
             await asyncio.sleep(0.5)  # Wait for server response (increased)
         
-        _LOGGER.info("[SUBSCRIBE] ✓ All subscriptions sent (%d devices), waiting for ACKs...", len(self._device_ids))
+        _LOGGER.debug("[SUBSCRIBE] ✓ All subscriptions sent (%d devices), waiting for ACKs...", len(self._device_ids))
 
-    async def _send_message(self, msg: Dict[str, Any]) -> None:
-        """Send a message via WebSocket."""
-        if not self._ws or self._ws.closed:
-            raise RuntimeError("WebSocket is not connected")
-
-        _LOGGER.debug("[WS_SEND] %s", json.dumps(msg, indent=2))
-        await self._ws.send_json(msg)
-    
-    def _get_cooking_state(self, device_id: str) -> Dict[str, Any]:
-        """Get cooking state service for a device."""
-        snap = self._store.get(device_id, {}).get("snapshot", {})
-        services = snap.get("services", {})
-        
-        # Find cooking.state.v1 service
-        for service_id, state in services.items():
-            if not isinstance(state, dict):
-                continue
-            if state.get("serviceType") == "cloud.smarthq.service.cooking.state.v1":
-                return state
-        
-        return {}
     
     def _check_device_ready_for_commands(self, device_id: str, service_type: str = "") -> Tuple[bool, str]:
-        """
-        Check if device is in a state where it can accept commands.
-        Returns (is_ready, reason_if_not_ready)
-        
-        service_type: Optional service type to determine if runStatus check is needed
-        """
-        # Check presence
-        device_data = self._store.get(device_id, {})
-        presence_info = device_data.get("presence", {})
-        presence_status = presence_info.get("presence", "UNKNOWN")
-        
-        if presence_status != "ONLINE":
-            return False, f"Device is {presence_status}"
-        
-        # For light/brightness services, presence check is enough
-        # These should work even when device is in standby (runStatus=off)
-        is_light_service = any(keyword in service_type.lower() for keyword in ["light", "brightness"])
-
-        if is_light_service:
-            _LOGGER.debug(
-                "[DEVICE_STATE] %s: Light service detected - skipping runStatus check",
-                device_id[:8]
-            )
-            return True, ""
-
-        # Preference/settings services (e.g. temperatureunits, mode selections
-        # that are device configuration rather than active cooking commands)
-        # do NOT require remoteEnable — they are always available when ONLINE.
-        _PREFERENCE_SERVICE_KEYWORDS = (
-            "temperatureunits",
-            "service.mode",
-            "service.setting",
-        )
-        is_preference_service = any(kw in service_type.lower() for kw in _PREFERENCE_SERVICE_KEYWORDS)
-
-        if is_preference_service:
-            _LOGGER.debug(
-                "[DEVICE_STATE] %s: Preference/settings service detected - skipping remoteEnable check",
-                device_id[:8]
-            )
-            return True, ""
-        
-        # Check cooking state for non-light services
-        cooking_state = self._get_cooking_state(device_id)
-        if not cooking_state:
-            # No cooking state - might be okay for simple devices
-            return True, ""
-        
-        remote_enable = cooking_state.get("remoteEnable")
-        if remote_enable is False:
-            return False, "Remote control is disabled"
-        
-        run_status = cooking_state.get("runStatus", "")
-        cooking_status = cooking_state.get("cookingStatus", "")
-        
-        _LOGGER.debug(
-            "[DEVICE_STATE] %s: presence=%s, runStatus=%s, cookingStatus=%s, remoteEnable=%s",
-            device_id[:8],
-            presence_status,
-            run_status,
-            cooking_status,
-            remote_enable
-        )
-        
-        # For cooking services, warn if device is off but still allow the command
-        # Let the device/server decide if the command should be accepted
-        if "off" in str(run_status).lower():
-            _LOGGER.warning(
-                "[DEVICE_STATE] Device %s is OFF - some commands may timeout. "
-                "Light commands should still work in standby.",
-                device_id[:8]
-            )
-        
+        """The Sidekick accepts setting changes whenever it is online."""
+        presence = (self._store.get(device_id, {}).get("presence") or {}).get("presence", "UNKNOWN")
+        if presence != "ONLINE":
+            return False, f"Device is {presence}"
         return True, ""
 
     async def async_send_service_command(
@@ -345,7 +241,7 @@ class SmartHQWebsocket:
         if not service_device_type:
             raise ValueError("service must contain a non-empty 'serviceDeviceType'")
 
-        _LOGGER.info(
+        _LOGGER.debug(
             "[SERVICE_CMD] device=%s serviceType=%s domain=%s commandType=%s params=%s",
             device_id[:8],
             service_type,
@@ -364,287 +260,15 @@ class SmartHQWebsocket:
                 service_device_type=service_device_type,
                 command=command,
             )
-            _LOGGER.info("[SERVICE_CMD] ✓ Command sent successfully")
+            _LOGGER.debug("[SERVICE_CMD] ✓ Command sent successfully")
         except Exception as err:
             _LOGGER.error("[SERVICE_CMD] ✗ Failed: %s", err, exc_info=True)
             raise
 
-    async def async_set_toggle(
-        self,
-        device_id: str,
-        service_id: str,
-        on: bool
-    ) -> None:
-        """Send toggle command via REST API."""
-        _LOGGER.info(
-            "[TOGGLE_CMD] device=%s service=%s -> on=%s",
-            device_id[:8],
-            service_id[:8],
-            on,
-        )
-        
-        # Get service metadata first to determine type
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType", "cloud.smarthq.service.toggle")
-        
-        # Check device state with service type context
-        is_ready, reason = self._check_device_ready_for_commands(device_id, service_type)
-        if not is_ready:
-            _LOGGER.error("[TOGGLE_CMD] Device not ready: %s - aborting command", reason)
-            raise RuntimeError(f"Device not ready: {reason}")
-        
-        # Log device state before sending command
-        cooking_state = self._get_cooking_state(device_id)
-        presence_info = self._store.get(device_id, {}).get("presence", {})
-        
-        domain_type = service_meta.get("domainType", "")
-        service_device_type = service_meta.get("serviceDeviceType", "")
-        
-        # Validate metadata - critical fields must not be empty
-        if not service_type:
-            _LOGGER.error("[TOGGLE_CMD] CRITICAL: serviceType is empty! metadata=%s", service_meta)
-            raise ValueError("serviceType cannot be empty")
-        if not service_device_type:
-            _LOGGER.error("[TOGGLE_CMD] CRITICAL: serviceDeviceType is empty! metadata=%s", service_meta)
-            raise ValueError("serviceDeviceType cannot be empty")
-        
-        _LOGGER.info(
-            "[TOGGLE_CMD_STATE] Sending command with device state:\n"
-            "  ServiceType: %s\n"
-            "  ServiceDeviceType: %s\n"
-            "  DomainType: %s\n"
-            "  Presence: %s\n"
-            "  RunStatus: %s\n"
-            "  CookingStatus: %s\n"
-            "  RemoteEnable: %s",
-            service_type,
-            service_device_type,
-            domain_type,
-            presence_info.get("presence", "UNKNOWN"),
-            cooking_state.get("runStatus", "N/A"),
-            cooking_state.get("cookingStatus", "N/A"),
-            cooking_state.get("remoteEnable", "N/A")
-        )
-
-        # Build command dict
-        command = {
-            "commandType": "cloud.smarthq.command.toggle.set",
-            "on": on
-        }
-
-        try:
-            # Send via REST API
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-
-            # Optimistic update
-            snap = self._store.get(device_id, {}).get("snapshot", {})
-            services = snap.get("services", {})
-            if service_id in services:
-                services[service_id]["on"] = on
-                _LOGGER.debug(
-                    "[TOGGLE_CMD] Optimistic update: service %s on=%s",
-                    service_id[:8],
-                    on,
-                )
-
-            _LOGGER.info("[TOGGLE_CMD] ✓ Command sent successfully")
-
-        except Exception as e:
-            _LOGGER.error("[TOGGLE_CMD] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_cooking_mode(self, device_id: str, service_id: str, mode_token: str,
-                                     cavity_temp_f: int = None, cook_time_minutes: int = None,
-                                     probe_temp_f: int = None, smoke_level: int = None,
-                                     auto_keep_warm: bool = None,
-                                     doneness_level: str = None,
-                                     cook_option: str = None,
-                                     numeric_option: int = None) -> None:
-        """Send cooking mode command via REST API.
-
-        Note: cooking mode command does not use serviceId,
-        but directly sets selected cook mode in domainType.
-        Temperature, timer, probe target, smoke level, auto keep warm,
-        doneness level, option and numeric option can also be set together.
-        """
-        _LOGGER.info(
-            "[COOKING_MODE_CMD] device=%s mode_domain=%s, temp=%s°F, timer=%smin, probe=%s°F, smoke=%s, warm=%s",
-            device_id[:8], mode_token, cavity_temp_f, cook_time_minutes, probe_temp_f, smoke_level, auto_keep_warm
-        )
-        
-        # Check device state
-        is_ready, reason = self._check_device_ready_for_commands(device_id)
-        if not is_ready:
-            _LOGGER.error("[COOKING_MODE_CMD] Cannot send command: %s", reason)
-            raise RuntimeError(f"Device not ready for commands: {reason}")
-        
-        # Build command object
-        command = {
-            "commandType": "cloud.smarthq.command.cooking.mode.v1.set"
-        }
-        
-        # Add temperature if provided
-        if cavity_temp_f is not None:
-            command["cavityFahrenheit"] = cavity_temp_f
-        
-        # Add probe target if provided
-        if probe_temp_f is not None:
-            command["probeFahrenheit"] = probe_temp_f
-        
-        # Add cook time if provided
-        if cook_time_minutes is not None:
-            command["cookTimeSeconds"] = cook_time_minutes * 60
-        
-        # Add smoke level if provided (Smoker-specific; uses numericOptionValue
-        # ONLY when no generic numeric_option is also set).
-        if smoke_level is not None and numeric_option is None:
-            command["numericOptionValue"] = smoke_level
-
-        # Add auto keep warm if provided
-        if auto_keep_warm is not None:
-            command["autoKeepWarm"] = auto_keep_warm
-
-        # Add doneness level if provided (cookie, pizza, toast, bagel…)
-        if doneness_level is not None:
-            command["donenessLevel"] = doneness_level
-
-        # Add cook option if provided (cookie freshness, pizza type…)
-        if cook_option is not None:
-            command["option"] = cook_option
-
-        # Add numeric option if provided (slice count, pizza size…).
-        # This wins over smoke_level because they share numericOptionValue.
-        if numeric_option is not None:
-            command["numericOptionValue"] = numeric_option
-
-        # Look up the serviceDeviceType for this mode domain from the stored snapshot.
-        # This is required because different device types (Toaster Oven, Smoker, Oven)
-        # use different serviceDeviceType values in the REST API.
-        # We only look within THIS device's snapshot — never fall back to another device.
-        snap = self._store.get(device_id, {}).get("snapshot", {})
-        service_device_type: str | None = None
-
-        # Pass 1: exact match on domainType == mode_token
-        for svc in (snap.get("services") or {}).values():
-            if not isinstance(svc, dict):
-                continue
-            if svc.get("domainType") == mode_token:
-                sdt = svc.get("serviceDeviceType") or ""
-                if sdt:
-                    service_device_type = sdt
-                break
-
-        # Pass 2: any cooking.mode.v1 service on this device (same device, different domain)
-        if not service_device_type:
-            for svc in (snap.get("services") or {}).values():
-                if not isinstance(svc, dict):
-                    continue
-                if svc.get("serviceType") == "cloud.smarthq.service.cooking.mode.v1":
-                    sdt = svc.get("serviceDeviceType") or ""
-                    if sdt:
-                        service_device_type = sdt
-                        break
-
-        if not service_device_type:
-            _LOGGER.error(
-                "[COOKING_MODE_CMD] Could not determine serviceDeviceType for device=%s "
-                "mode=%s — aborting to avoid sending command to wrong device type",
-                device_id[:8], mode_token,
-            )
-            raise RuntimeError(
-                f"serviceDeviceType unknown for device {device_id[:8]}, mode {mode_token}"
-            )
-
-        _LOGGER.info("[COOKING_MODE_CMD] Using serviceDeviceType=%s", service_device_type)
-
-        try:
-            # Send via REST API
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type="cloud.smarthq.service.cooking.mode.v1",
-                domain_type=mode_token,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            
-            _LOGGER.info("[COOKING_MODE_CMD] ✓ Command sent successfully")
-            
-        except Exception as e:
-            _LOGGER.error("[COOKING_MODE_CMD] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_power_off_smoker(self, device_id: str) -> None:
-        """Power off smoker (set to Standby state).
-        
-        Approach: Send minimal cooking mode command without optional parameters.
-        Let the device/API handle the power off based on command structure.
-        """
-        _LOGGER.info("[POWER_OFF_CMD] device=%s - Powering off smoker to Standby", device_id[:8])
-        
-        # Get current cooking mode from device state
-        snap = self._store.get(device_id, {}).get("snapshot", {})
-        services = snap.get("services", {})
-        
-        # Find cooking.mode service to get current mode
-        current_mode = "cloud.smarthq.domain.cooking.custom"  # default fallback
-        for sid, svc in services.items():
-            if not isinstance(svc, dict):
-                continue
-            stype = str(svc.get("serviceType") or "")
-            if stype == "cloud.smarthq.service.cooking.mode.v1":
-                domain = str(svc.get("domainType") or "")
-                if domain and "cooking" in domain:
-                    current_mode = domain
-                    break
-        
-        _LOGGER.debug("[POWER_OFF_CMD] Using cooking mode: %s", current_mode)
-        
-        # Look up serviceDeviceType from this device's snapshot
-        service_device_type: str | None = None
-        for svc in services.values():
-            if not isinstance(svc, dict):
-                continue
-            if svc.get("serviceType") == "cloud.smarthq.service.cooking.mode.v1":
-                sdt = svc.get("serviceDeviceType") or ""
-                if sdt:
-                    service_device_type = sdt
-                    break
-
-        if not service_device_type:
-            _LOGGER.error("[POWER_OFF_CMD] Could not determine serviceDeviceType for device=%s", device_id[:8])
-            raise RuntimeError(f"serviceDeviceType unknown for device {device_id[:8]}")
-
-        # Try sending just the command type - let API handle power off
-        # Don't include cooking parameters at all
-        command = {
-            "commandType": "cloud.smarthq.command.cooking.mode.v1.set"
-        }
-        
-        try:
-            # Send via REST API
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type="cloud.smarthq.service.cooking.mode.v1",
-                domain_type=current_mode,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            
-            _LOGGER.info("[POWER_OFF_CMD] ✓ Power off command sent successfully")
-            
-        except Exception as e:
-            _LOGGER.error("[POWER_OFF_CMD] ✗ Failed: %s", e, exc_info=True)
-            raise
 
     async def async_set_mode(self, device_id: str, service_id: str, mode_token: str) -> None:
         """Send mode change command via REST API."""
-        _LOGGER.info("[MODE_CMD] device=%s service=%s -> mode=%s", device_id[:8], service_id[:8], mode_token)
+        _LOGGER.debug("[MODE_CMD] device=%s service=%s -> mode=%s", device_id[:8], service_id[:8], mode_token)
         
         # Get service metadata first to determine type
         service_meta = self._get_service_metadata(device_id, service_id)
@@ -658,8 +282,6 @@ class SmartHQWebsocket:
             _LOGGER.error("[MODE_CMD] Device not ready: %s - aborting command", reason)
             raise RuntimeError(f"Device not ready: {reason}")
         
-        # Log device state before sending command
-        cooking_state = self._get_cooking_state(device_id)
         presence_info = self._store.get(device_id, {}).get("presence", {})
         
         # Validate metadata - critical fields must not be empty
@@ -670,22 +292,16 @@ class SmartHQWebsocket:
             _LOGGER.error("[MODE_CMD] CRITICAL: serviceDeviceType is empty! metadata: serviceType=%s, serviceDeviceType=%s, domainType=%s", service_type, service_device_type, domain_type)
             raise ValueError("serviceDeviceType cannot be empty")
         
-        _LOGGER.info(
+        _LOGGER.debug(
             "[MODE_CMD_STATE] Sending command with device state:\n"
             "  ServiceType: %s\n"
             "  ServiceDeviceType: %s\n"
             "  DomainType: %s\n"
-            "  Presence: %s\n"
-            "  RunStatus: %s\n"
-            "  CookingStatus: %s\n"
-            "  RemoteEnable: %s",
+            "  Presence: %s",
             service_type,
             service_device_type,
             domain_type,
             presence_info.get("presence", "UNKNOWN"),
-            cooking_state.get("runStatus", "N/A"),
-            cooking_state.get("cookingStatus", "N/A"),
-            cooking_state.get("remoteEnable", "N/A")
         )
         
         # Build command dict
@@ -718,364 +334,12 @@ class SmartHQWebsocket:
                     mode_token,
                 )
             
-            _LOGGER.info("[MODE_CMD] ✓ Command sent successfully")
+            _LOGGER.debug("[MODE_CMD] ✓ Command sent successfully")
             
         except Exception as e:
             _LOGGER.error("[MODE_CMD] ✗ Failed: %s", e, exc_info=True)
             raise
 
-    async def async_set_laundry_mode(
-        self, device_id: str, service_id: str, domain_token: str
-    ) -> None:
-        """Send cloud.smarthq.command.laundry.mode.v1.set via REST API.
-
-        Args:
-            device_id:    Device ID string
-            service_id:   The specific laundry.mode.v1 service ID for this domain
-            domain_token: The full domain type token (e.g. cloud.smarthq.domain.laundry.jeans)
-        """
-        _LOGGER.info(
-            "[LAUNDRY_MODE] device=%s service=%s -> domain=%s",
-            device_id[:8], service_id[:8], domain_token,
-        )
-
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.laundry.mode.v1"
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or domain_token
-
-        if not service_device_type:
-            _LOGGER.error("[LAUNDRY_MODE] serviceDeviceType missing for service %s", service_id[:8])
-            raise ValueError("serviceDeviceType cannot be empty for laundry mode command")
-
-        command = {
-            "commandType": "cloud.smarthq.command.laundry.mode.v1.set",
-        }
-
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[LAUNDRY_MODE] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[LAUNDRY_MODE] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_laundry_toggle_v2(
-        self, device_id: str, service_id: str, on: bool
-    ) -> None:
-        """Send cloud.smarthq.command.laundry.toggle.v2.set via REST API."""
-        _LOGGER.info(
-            "[LAUNDRY_TOGGLE_V2] device=%s service=%s -> on=%s",
-            device_id[:8], service_id[:8], on,
-        )
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.laundry.toggle.v2"
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or ""
-
-        if not service_device_type:
-            raise ValueError("serviceDeviceType cannot be empty for laundry.toggle.v2 command")
-
-        command = {
-            "commandType": "cloud.smarthq.command.laundry.toggle.v2.set",
-            "on": on,
-        }
-
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[LAUNDRY_TOGGLE_V2] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[LAUNDRY_TOGGLE_V2] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_dishwasher_mode(
-        self, device_id: str, service_id: str, domain_token: str
-    ) -> None:
-        """Send cloud.smarthq.command.dishwasher.mode.v1.set via REST API."""
-        _LOGGER.info(
-            "[DISHWASHER_MODE] device=%s service=%s -> domain=%s",
-            device_id[:8], service_id[:8], domain_token,
-        )
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.dishwasher.mode.v1"
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or domain_token
-
-        if not service_device_type:
-            raise ValueError("serviceDeviceType cannot be empty for dishwasher mode command")
-
-        command = {"commandType": "cloud.smarthq.command.dishwasher.mode.v1.set"}
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[DISHWASHER_MODE] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[DISHWASHER_MODE] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_dishwasher_state_command(
-        self, device_id: str, service_id: str, command_type: str
-    ) -> None:
-        """Send dishwasher.state.v1 start/stop/pause command via REST API."""
-        _LOGGER.info(
-            "[DISHWASHER_STATE] device=%s service=%s -> %s",
-            device_id[:8], service_id[:8], command_type,
-        )
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.dishwasher.state.v1"
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or ""
-
-        if not service_device_type:
-            raise ValueError("serviceDeviceType cannot be empty for dishwasher state command")
-
-        command = {"commandType": command_type}
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[DISHWASHER_STATE] ✓ %s sent successfully", command_type)
-        except Exception as e:
-            _LOGGER.error("[DISHWASHER_STATE] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_advantium_command(
-        self, device_id: str, service_id: str, command_type: str
-    ) -> None:
-        """Send cooking.advantium start/stop/pause/resume command via REST API."""
-        _LOGGER.info(
-            "[ADVANTIUM] device=%s service=%s -> %s",
-            device_id[:8], service_id[:8], command_type,
-        )
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.cooking.advantium"
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or ""
-
-        command = {"commandType": command_type}
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[ADVANTIUM] ✓ %s sent successfully", command_type)
-        except Exception as e:
-            _LOGGER.error("[ADVANTIUM] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_generic_mode(
-        self,
-        device_id: str,
-        service_id: str,
-        command_type: str,
-        mode_token: str,
-        extra_params: dict | None = None,
-    ) -> None:
-        """Send a generic mode set command (flexdispense, stainremoval, etc.)."""
-        _LOGGER.info(
-            "[GENERIC_MODE] device=%s service=%s cmd=%s mode=%s",
-            device_id[:8], service_id[:8], command_type, mode_token,
-        )
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or ""
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or ""
-
-        command: dict = {"commandType": command_type, "mode": mode_token}
-        if extra_params:
-            command.update(extra_params)
-
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[GENERIC_MODE] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[GENERIC_MODE] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_thermostat(
-        self,
-        device_id: str,
-        service_id: str,
-        **params,
-    ) -> None:
-        """Send thermostat.v1.set command — pass kwargs as command fields (mode, on, fanSpeed, coolFahrenheit, etc.)."""
-        _LOGGER.info("[THERMOSTAT] device=%s service=%s params=%s", device_id[:8], service_id[:8], params)
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.thermostat.v1"
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or ""
-
-        command: dict = {"commandType": "cloud.smarthq.command.thermostat.v1.set"}
-        command.update(params)
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[THERMOSTAT] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[THERMOSTAT] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_waterheater(
-        self,
-        device_id: str,
-        service_id: str,
-        **params,
-    ) -> None:
-        """Send waterheater.v1.set command — pass kwargs as command fields (mode, setpointFahrenheit, capacity)."""
-        _LOGGER.info("[WATERHEATER] device=%s service=%s params=%s", device_id[:8], service_id[:8], params)
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.waterheater.v1"
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-        domain_type = service_meta.get("domainType") or ""
-
-        command: dict = {"commandType": "cloud.smarthq.command.waterheater.v1.set"}
-        command.update(params)
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[WATERHEATER] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[WATERHEATER] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_color(
-        self,
-        device_id: str,
-        service_id: str,
-        **params,
-    ) -> None:
-        """Send color.set command.
-
-        Accepted kwargs (at least one required):
-          rgb="#RRGGBB"                         — RGB hex string
-          hsb={"hue": 0, "saturation": 0.5, "brightness": 0.5}
-          whitenessTemperatureKelvin=3100
-          red, green, blue, intensity           — individual RGB+intensity components
-        """
-        _LOGGER.info("[COLOR] device=%s service=%s params=%s", device_id[:8], service_id[:8], params)
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.color"
-        domain_type = service_meta.get("domainType") or ""
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-
-        command: dict = {"commandType": "cloud.smarthq.command.color.set"}
-        command.update(params)
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[COLOR] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[COLOR] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_accent_light(
-        self,
-        device_id: str,
-        service_id: str,
-        **params,
-    ) -> None:
-        """Send cooking.prorange.accent.light.set command.
-
-        Accepted kwargs (all optional):
-          brightness       : int (0-100)
-          colorTemperature : int (Kelvin)
-          customColorActive: bool
-          customColorCode  : str
-        """
-        _LOGGER.info("[ACCENT_LIGHT] device=%s service=%s params=%s", device_id[:8], service_id[:8], params)
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType") or "cloud.smarthq.service.cooking.prorange.accent.light"
-        domain_type = service_meta.get("domainType") or ""
-        service_device_type = service_meta.get("serviceDeviceType") or ""
-
-        command: dict = {"commandType": "cloud.smarthq.command.cooking.prorange.accent.light.set"}
-        command.update(params)
-        try:
-            await self._api.async_send_command(
-                device_id=device_id,
-                service_type=service_type,
-                domain_type=domain_type,
-                service_device_type=service_device_type,
-                command=command,
-            )
-            _LOGGER.info("[ACCENT_LIGHT] ✓ Command sent successfully")
-        except Exception as e:
-            _LOGGER.error("[ACCENT_LIGHT] ✗ Failed: %s", e, exc_info=True)
-            raise
-
-    async def async_set_smoke_level(self, device_id: str, service_id: str, level: int) -> None:
-        """Send smoke level command using official format."""
-        _LOGGER.info("[SMOKE_CMD] device=%s service=%s -> level=%s", device_id[:8], service_id[:8], level)        
-        service_meta = self._get_service_metadata(device_id, service_id)
-        service_type = service_meta.get("serviceType", "cloud.smarthq.service.integer")
-        domain_type = service_meta.get("domainType", "")
-        device_type = service_meta.get("deviceType", "")
-        
-        payload = {
-            "kind": "service#command",
-            "deviceId": device_id,
-            "serviceType": service_type,
-            "domainType": domain_type,
-            "serviceDeviceType": device_type,
-            "command": {
-                "commandType": "cloud.smarthq.command.integer.set",
-                "numericOptionValue": level
-            }
-        }
-        
-        try:
-            _LOGGER.info("[SMOKE_CMD] Sending: %s", json.dumps(payload, indent=2))
-            if self._ws and not self._ws.closed:
-                await self._ws.send_json(payload)
-                await asyncio.sleep(0.5)
-                _LOGGER.info("[SMOKE_CMD] ✓ Command sent")
-                return
-        except Exception as e:
-            _LOGGER.error("[SMOKE_CMD] ✗ Exception: %s", e, exc_info=True)
 
     def _get_service_metadata(self, device_id: str, service_id: str) -> Dict[str, Any]:
         """Extract service metadata from store for command construction."""
@@ -1171,20 +435,6 @@ class SmartHQWebsocket:
             "serviceDeviceType": info.get("deviceType", ""),
         }
 
-    def _optimistic_toggle_update(self, service_id: str, on: bool) -> None:
-        """Optimistically update toggle state before server confirmation."""
-        for device_id, dev_data in self._store.items():
-            snap = dev_data.get("snapshot") or {}
-            services = snap.get("services") or {}
-            if service_id in services:
-                services[service_id]["on"] = on
-                _LOGGER.debug("[TOGGLE_CMD] Optimistic update: service %s on=%s", service_id[:8], on)
-                # Send dispatcher signal
-                async_dispatcher_send(
-                    self.hass,
-                    SIGNAL_DEVICE_UPDATED.format(device_id=device_id)
-                )
-                break
 
     async def _on_message(self, payload: Dict[str, Any]) -> None:
         """Apply events to store and notify entities."""
@@ -1200,13 +450,13 @@ class SmartHQWebsocket:
             device_id = payload.get("deviceId")
             
             if device_id:
-                _LOGGER.info(
+                _LOGGER.debug(
                     "[SUBSCRIBE_ACK] ✓ Device subscription confirmed: deviceId=%s, success=%s",
                     device_id[:8] if device_id else "N/A",
                     success
                 )
             else:
-                _LOGGER.info("[SUBSCRIBE_ACK] ✓ Global subscription confirmed: success=%s", success)
+                _LOGGER.debug("[SUBSCRIBE_ACK] ✓ Global subscription confirmed: success=%s", success)
             
             return
         
@@ -1235,7 +485,7 @@ class SmartHQWebsocket:
             success = body.get("success", False)
             outcome = body.get("outcome", "")
             
-            _LOGGER.info(
+            _LOGGER.debug(
                 "[COMMAND_RESPONSE] id=%s, code=%s, success=%s, outcome=%s",
                 cmd_id,
                 code,
@@ -1306,24 +556,10 @@ class SmartHQWebsocket:
                 
                 # Additional logging of device state info
                 if did:
-                    cooking_state = self._get_cooking_state(did)
-                    presence_info = self._store.get(did, {}).get("presence", {})
-                    presence = presence_info.get("presence", "UNKNOWN")
-                    
-                    _LOGGER.error(
-                        "[COMMAND_TIMEOUT_STATE] Device state when timeout occurred:\n"
-                        "  Presence: %s\n"
-                        "  RunStatus: %s\n"
-                        "  CookingStatus: %s\n"
-                        "  RemoteEnable: %s\n"
-                        "  → Device may not respond to commands in current state",
-                        presence,
-                        cooking_state.get("runStatus", "N/A"),
-                        cooking_state.get("cookingStatus", "N/A"),
-                        cooking_state.get("remoteEnable", "N/A")
-                    )
+                    presence = (self._store.get(did, {}).get("presence") or {}).get("presence", "UNKNOWN")
+                    _LOGGER.error("[COMMAND_TIMEOUT_STATE] Device presence when timeout occurred: %s", presence)
             else:
-                _LOGGER.info(
+                _LOGGER.debug(
                     "[COMMAND_OUTCOME] Command completed: %s (correlation=%s)",
                     outcome,
                     correlation_id[:8] if len(correlation_id) > 8 else correlation_id
@@ -1348,7 +584,7 @@ class SmartHQWebsocket:
                     "active": not is_clear,
                 }
                 
-                _LOGGER.info("[ALERT] %s: %s (active=%s)", did[:8], alert_type, not is_clear)
+                _LOGGER.debug("[ALERT] %s: %s (active=%s)", did[:8], alert_type, not is_clear)
                 async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=did))
 
                 # Publish to HA Event Bus so automations can react
@@ -1402,7 +638,7 @@ class SmartHQWebsocket:
                         break
                 
                 if updated:
-                    _LOGGER.info("[SETTING_UPDATE] %s: setting %s = %s", did[:8], setting_id[:8], body.get("current", body.get("enabled", body.get("value", body.get("ruleEnabled")))))
+                    _LOGGER.debug("[SETTING_UPDATE] %s: setting %s = %s", did[:8], setting_id[:8], body.get("current", body.get("enabled", body.get("value", body.get("ruleEnabled")))))
                     async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=did))
                 else:
                     _LOGGER.debug("[SETTING_UPDATE] %s: setting %s not found in store", did[:8], setting_id)
@@ -1494,29 +730,12 @@ class SmartHQWebsocket:
                 base = dict(cur_services.get(sid) or {})
                 base.update(st)
                 cur_services[sid] = base
-
-            if any(
-                st.get("serviceType") == THERMOSTAT_SERVICE and st.get("on") is False
-                for st in svc_states.values()
-            ):
-                for service_state in cur_services.values():
-                    if service_state.get("serviceType") == POWER_USAGE_SERVICE:
-                        service_state["instantaneousPower"] = 0
             
             # Update index
             cur_index = snap.setdefault("index", {})
             cur_index.update(index)
             
             _LOGGER.debug("[SERVICE_UPDATE] %s: %d services updated", did[:8], len(svc_states))
-            # Log trigger service disabled state changes for Remote Start debugging
-            for sid, st in svc_states.items():
-                if st.get("serviceType") == "cloud.smarthq.service.trigger":
-                    _LOGGER.debug(
-                        "[TRIGGER_STATE] %s domain=%s disabled=%s",
-                        did[:8],
-                        st.get("domainType", "").split(".")[-1],
-                        st.get("disabled"),
-                    )
             async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=did))
             return
 

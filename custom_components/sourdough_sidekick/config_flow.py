@@ -2,19 +2,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict
-
-import voluptuous as vol
-from homeassistant import config_entries
+from typing import Any
 from homeassistant.config_entries import SOURCE_REAUTH
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import config_entry_oauth2_flow
 
-from .const import (
-    DOMAIN,
-    DEFAULT_OPTIONS,
-    OPTION_SHOW_ALT_TEMPS,
-)
+from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -31,14 +24,6 @@ class OAuth2FlowHandler(
     def logger(self) -> logging.Logger:
         """Logger required by AbstractOAuth2FlowHandler."""
         return _LOGGER
-
-    @staticmethod
-    @config_entries.callback
-    def async_get_options_flow(
-        config_entry: config_entries.ConfigEntry,
-    ) -> "SmartHQOptionsFlowHandler":
-        """Return the options flow handler."""
-        return SmartHQOptionsFlowHandler(config_entry)
 
     async def async_step_reauth(
         self, entry_data: dict[str, Any]
@@ -62,23 +47,5 @@ class OAuth2FlowHandler(
                 self._get_reauth_entry(),
                 data_updates=data,
             )
-        return self.async_create_entry(title="Sourdough Sidekick", data=data, options=DEFAULT_OPTIONS)
+        return self.async_create_entry(title="Sourdough Sidekick", data=data)
 
-
-class SmartHQOptionsFlowHandler(config_entries.OptionsFlow):
-    """Options for SmartHQ integration."""
-
-    def __init__(self, entry: config_entries.ConfigEntry) -> None:
-        self.entry = entry
-
-    async def async_step_init(self, user_input: Dict[str, Any] | None = None) -> FlowResult:
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-
-        opts = {**DEFAULT_OPTIONS, **(self.entry.options or {})}
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema({
-                vol.Optional(OPTION_SHOW_ALT_TEMPS, default=opts[OPTION_SHOW_ALT_TEMPS]): bool,
-            }),
-        )

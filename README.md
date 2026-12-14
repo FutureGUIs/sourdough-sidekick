@@ -7,6 +7,9 @@
 
 Monitor your Sourdough Sidekick and manage supported settings through the SmartHQ cloud API. This is an independent community integration, not an official GE Appliances or FirstBuild release. An internet connection and SmartHQ account are required.
 
+> [!NOTE]
+> **This integration supports only the Sourdough Sidekick.** Other GE Appliances / SmartHQ devices on the same account (ovens, refrigerators, laundry and so on) are ignored and get no devices or entities. For those, use [GE Appliances' SmartHQ integration](https://github.com/geappliances/geappliances-smarthq-integration).
+
 ## Features
 
 - Starter status and mode with readable names (for example "In progress", "Auto goal"), a Feeding Recipe summary for the active mode, goal amount, and crock presence.
@@ -14,7 +17,7 @@ Monitor your Sourdough Sidekick and manage supported settings through the SmartH
 - Sound, display brightness, temperature units, and temperature offset when exposed by the device's public API.
 - Firmware update entities with manual installation, eligibility checks, and version confirmation.
 - Live cloud updates and local Sourdough Sidekick icons for light/dark mode.
-- Optional dashboard generator, cream/brown theme, and notification blueprint.
+- Optional cream/brown theme and notification blueprint.
 
 Sound, brightness, and firmware installation have been confirmed on the owner's Sidekick. Actual services and commands depend on device firmware and SmartHQ API support. Starting a feeding cycle or changing the feeding mode still happens on the appliance.
 
@@ -32,7 +35,7 @@ Or add it manually:
 4. Restart Home Assistant.
 5. Go to **Settings → Devices & services → Add integration → Sourdough Sidekick**.
 
-HACS installs only `custom_components/sourdough_sidekick`. The optional theme, dashboard helper, and notification blueprint require the additional steps below. This repository is a HACS custom repository; it is not yet included in the default marketplace catalog.
+HACS installs only `custom_components/sourdough_sidekick`. The optional theme and notification blueprint require the additional steps below. Until it is accepted into the default catalog, add this repository to HACS as a custom repository.
 
 ### Existing manual installations
 
@@ -56,13 +59,11 @@ For the earlier `smarthq`-domain build, remove the old integration entry and fol
 
 Enter secrets directly in Home Assistant. Do not commit them or paste them into issues. The callback URL remains the same when your server has a custom hostname.
 
-## Optional dashboard, theme, and notifications
+## Optional theme and notifications
 
 See [manual setup and extras](docs/manual-setup.md).
 
-- `tools/make_dashboard.py` reads your actual entity IDs and produces a dashboard using built-in cards. It prompts privately for an HA access token and performs a read-only states request.
 - `themes/sourdough_sidekick.yaml` provides the website-inspired cream/brown palette.
-- `www/sourdough_sidekick` provides dashboard images; integration icons are already installed by HACS.
 - `blueprints/automation/sourdough_sidekick/sidekick_notifications.yaml` provides ready/full-crock notification setup.
 
 No firmware is installed automatically. The explicit Install action refreshes device state, requires a supported/enabled firmware service and an online, idle device, and monitors the result. It does not resend an install command after a reboot disconnection.
@@ -73,9 +74,9 @@ The integration's entities work with Assist like any other Home Assistant entiti
 
 The integration also registers an optional LLM API named **Sourdough Sidekick** for AI conversation agents (OpenAI, Google Generative AI, Ollama and others). It is off until you turn it on in the agent's own settings, under the agent's **Control Home Assistant** options. It adds three tools:
 
-- `sourdough_sidekick_list_appliances` lists the connected appliances (read-only).
-- `sourdough_sidekick_get_appliance_status` returns an appliance's status and its controllable entities and options (read-only).
-- `sourdough_sidekick_control_appliance` changes one of the integration's own entities through the standard Home Assistant actions. Locks, alarms, cameras and other sensitive domains are refused, and heating appliances need a second, confirmed call.
+- `sourdough_sidekick_list_appliances` lists your Sidekicks (read-only).
+- `sourdough_sidekick_get_appliance_status` returns a Sidekick's status and its controllable entities and options (read-only).
+- `sourdough_sidekick_control_appliance` changes one of the Sidekick's settings (its selects and switches) through the standard Home Assistant actions. Locks, alarms, cameras and other sensitive domains are refused.
 
 The integration does not change any other integration's settings, create automations, or send messages.
 
@@ -85,7 +86,8 @@ The integration does not change any other integration's settings, create automat
 - Missing controls can mean the public API does not expose that feature; the app may have additional capabilities.
 - For brightness or sound, the integration only offers device-advertised options. An explicitly disabled setting remains blocked.
 - Cancel the active appliance mode before attempting firmware installation.
-- The `sourdough_sidekick.diagnose` action can inspect advertised services. Remove secrets and account/device identifiers before sharing output.
+- For troubleshooting, use **Download diagnostics** on the integration (Settings > Devices & services > Sourdough Sidekick). Account and device identifiers are redacted, and the integration never logs or stores your tokens in it.
+- If the live connection to SmartHQ keeps failing, a repair issue appears under Settings > System > Repairs and clears itself when the connection recovers.
 - Report problems in [GitHub Issues](https://github.com/FutureGUIs/sourdough-sidekick/issues).
 
 ## Development and validation
@@ -95,7 +97,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q custom_components/sourdough_sidekick
 ```
 
-There are 60 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
+There are 58 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
 
 Read the [changelog](CHANGELOG.md) for version history.
 

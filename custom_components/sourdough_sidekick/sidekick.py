@@ -7,8 +7,11 @@ FIRMWARE = 'cloud.smarthq.service.firmware.v1'
 UPGRADE = 'cloud.smarthq.command.firmware.v1.upgrade'
 
 
+SIDEKICK_DEVICE_TYPE = 'cloud.smarthq.device.sourdoughstarter'
+
+
 def is_sidekick(item):
-    return item.get('deviceType') == 'cloud.smarthq.device.sourdoughstarter' or any(
+    return item.get('deviceType') == SIDEKICK_DEVICE_TYPE or any(
         s.get('serviceType') == SOURDOUGH for s in item.get('services', []) if isinstance(s, dict)
     )
 

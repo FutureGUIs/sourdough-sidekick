@@ -3,12 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, List
-
+from typing import Any, Dict
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
@@ -17,7 +14,7 @@ from .sidekick import STATE_TIME_KEY, is_sidekick, service_state_from_item
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = ["update", "sensor", "number", "switch", "binary_sensor", "select", "button", "climate", "water_heater", "light", "text"]
+PLATFORMS = ["update", "sensor", "switch", "binary_sensor", "select"]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -54,8 +51,9 @@ async def _ws_close(ws) -> None:
         return
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Set up the SmartHQ component."""
+    """Set up the integration."""
     return True
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """SmartHQ: One-time bootstrap + WebSocket real-time updates."""
@@ -101,7 +99,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             sid = str(svc.get("serviceId") or "")
             stype = str(svc.get("serviceType") or "")
             dtype = str(svc.get("domainType") or "")
-            state = svc.get("state") or {}
             
             if sid:
                 # Same structure as ws_client.py, plus lastStateTime for timers.
@@ -214,7 +211,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             
                             if changed:
                                 store[device_id]["settings"] = settings
-                                _LOGGER.info("[SETTINGS_POLL] Updated settings for %s", device_id[:8])
+                                _LOGGER.debug("[SETTINGS_POLL] Updated settings for %s", device_id[:8])
                                 async_dispatcher_send(hass, SIGNAL_DEVICE_UPDATED.format(device_id=device_id))
                     except Exception as e:
                         _LOGGER.debug("[SETTINGS_POLL] Failed for %s: %s", device_id[:8], e)
@@ -230,219 +227,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     bucket["settings_polling_task"] = polling_task
 
-    # Register debug dump service
-    async def _async_dump_service(call):
-        did = call.data.get("device_id")
-        store = bucket.get("store") or {}
-        if did:
-            data = store.get(did, {})
-            _LOGGER.warning("[DUMP] %s -> %s", did, data)
-        else:
-            _LOGGER.warning("[DUMP_ALL] %s", store)
-
-    hass.services.async_register(DOMAIN, "dump", _async_dump_service)
-
-    # ----- Device Diagnosis Service -----
-    async def _async_diagnose_device(call):
-        """Dump all services + state keys for a device as a persistent notification.
-
-        Usage: sourdough_sidekick.diagnose  data: {device_id: "<full-device-id>"}
-        Omit device_id to list all known device IDs.
-        """
-        target_did = call.data.get("device_id")
-        cur_store = bucket.get("store") or {}
-
-        if not target_did:
-            # Just list device IDs + nicknames
-            lines = []
-            for did, dev in cur_store.items():
-                nick = (dev.get("info") or {}).get("nickname") or "?"
-                svc_count = len((dev.get("snapshot") or {}).get("services") or {})
-                lines.append(f"- {did}\n  nickname={nick}  services={svc_count}")
-            msg = "Known devices:\n" + ("\n".join(lines) if lines else "  (none)")
-            await hass.services.async_call(
-                "persistent_notification", "create",
-                {"title": "Sourdough Sidekick Diagnose – Device List", "message": msg,
-                 "notification_id": "sourdough_sidekick_diagnose_list"},
-                blocking=False,
-            )
-            return
-
-        dev = cur_store.get(target_did)
-        if not dev:
-            await hass.services.async_call(
-                "persistent_notification", "create",
-                {"title": "Sourdough Sidekick Diagnose – Not Found",
-                 "message": f"device_id not in store:\n{target_did}",
-                 "notification_id": "sourdough_sidekick_diagnose_notfound"},
-                blocking=False,
-            )
-            return
-
-        snap = dev.get("snapshot") or {}
-        services = snap.get("services") or {}
-        lines = []
-
-        # ── Coordinator raw item structure ──────────────────────────────────
-        coord = bucket.get("coordinator")
-        coord_item = {}
-        if coord and coord.data:
-            coord_device = coord.data.get(target_did) or {}
-            coord_item = coord_device.get("item") or {}
-        coord_top_keys = list(coord_item.keys()) if coord_item else []
-        coord_svcs_raw = coord_item.get("services") if coord_item else None
-        coord_svc_count = len(coord_svcs_raw) if isinstance(coord_svcs_raw, (list, dict)) else "N/A"
-        first_svc_keys = list(coord_svcs_raw[0].keys()) if isinstance(coord_svcs_raw, list) and coord_svcs_raw else "N/A"
-        lines.append(
-            f"[COORDINATOR RAW ITEM]"
-            f"  item_top_keys={coord_top_keys}"
-            f"  services_type={type(coord_svcs_raw).__name__}"
-            f"  services_count={coord_svc_count}"
-            f"  first_svc_keys={first_svc_keys}\n"
-        )
-        lines.append("---\n")
-
-        for sid, st in services.items():
-            if not isinstance(st, dict):
-                continue
-            stype = st.get("serviceType") or ""
-            dom   = st.get("domainType") or ""
-            # Collect all state keys (exclude metadata keys)
-            meta = {"serviceType", "domainType", "serviceDeviceType", "label",
-                    "name", "config", "disabled"}
-            state_keys = {k: v for k, v in st.items() if k not in meta}
-            lines.append(
-                f"[{sid[:12]}]\n"
-                f"  type   : {stype}\n"
-                f"  domain : {dom}\n"
-                f"  state  : {state_keys}\n"
-            )
-
-        nick = (dev.get("info") or {}).get("nickname") or "?"
-        msg = (
-            f"device: {target_did[:16]}…\n"
-            f"nickname: {nick}\n"
-            f"services: {len(services)}\n\n"
-            + ("\n".join(lines) if lines else "  (no services)")
-        )
-        await hass.services.async_call(
-            "persistent_notification", "create",
-            {"title": f"Sourdough Sidekick Diagnose – {nick}",
-             "message": msg,
-             "notification_id": f"sourdough_sidekick_diagnose_{target_did[:16]}"},
-            blocking=False,
-        )
-
-    hass.services.async_register(DOMAIN, "diagnose", _async_diagnose_device)
-    # ----- end Device Diagnosis -----
-
-    # ----- Snapshot Debug Services -----
-    root = hass.data.setdefault(DOMAIN, {})
-    if not root.get("_services_registered"):
-
-        async def _svc_alert_snapshot(call):
-            """Display current store state as notification."""
-            target_entry_id = call.data.get("entry_id")
-            device_id = call.data.get("device_id")
-            service_id_filter = call.data.get("service_id")
-
-            target_bucket = None
-            if target_entry_id:
-                target_bucket = hass.data.get(DOMAIN, {}).get(target_entry_id)
-            else:
-                for eid, bkt in hass.data.get(DOMAIN, {}).items():
-                    if isinstance(bkt, dict) and "store" in bkt:
-                        target_bucket = bkt
-                        target_entry_id = eid
-                        break
-
-            store = (target_bucket or {}).get("store") or {}
-            dev = (store.get(device_id) or {}) if device_id else {}
-            snap = dev.get("snapshot") or {}
-            services = snap.get("services") or {}
-            index = snap.get("index") or {}
-            
-            lines = []
-            for sid, svc in services.items():
-                if service_id_filter and sid != service_id_filter:
-                    continue
-                # Extract type/domain/label/mode/supportedModes
-                stype = svc.get("serviceType") or ""
-                dom = svc.get("domainType") or ""
-                label = svc.get("label") or svc.get("name") or ""
-                mode = svc.get("mode")
-                cfg = svc.get("config") or {}
-                sup = cfg.get("supportedModes") or []
-                # Convert token array to clean string
-                tokens = []
-                for m in sup:
-                    tokens.append(m if isinstance(m, str) else str(m.get("token")))
-                # Reverse index (if available)
-                rev = {v: k for k, v in index.items()} if isinstance(index, dict) else {}
-                pair = rev.get(sid)  # ('cloud.smarthq.service.mode','cloud.smarthq.domain.light')
-                lines.append(
-                    f"- {sid}\n"
-                    f"  type={stype}  domain={dom}  label={label}\n"
-                    f"  index={pair}\n"
-                    f"  mode={mode}\n"
-                    f"  supportedModes={tokens}\n"
-                )
-
-            msg = (
-                f"entry_id: {target_entry_id or 'none'}\n"
-                f"device_id: {device_id or 'none'}\n"
-                f"services_total: {len(services)}\n"
-                f"detail:\n" + ("\n".join(lines) if lines else "  (no matching services)")
-            )
-
-            await hass.services.async_call(
-                "persistent_notification", "create",
-                {
-                    "title": "Sourdough Sidekick Snapshot",
-                    "message": msg,
-                    "notification_id": f"sourdough_sidekick_snapshot_{(target_entry_id or 'none')}_{device_id or 'none'}",
-                },
-                blocking=False,
-            )
-
-        hass.services.async_register(DOMAIN, "alert_snapshot", _svc_alert_snapshot)
-        root["_services_registered"] = True
-    # ----- end Snapshot Debug -----
-
-    # Enable debug notification service
-    async def _async_enable_debug_alerts(call):
-        """Enable debug persistent notifications for WS messages."""
-        store["_debug_alerts"] = True
-        _LOGGER.warning("[DEBUG] WS message notifications enabled")
-
-    async def _async_disable_debug_alerts(call):
-        """Disable debug persistent notifications."""
-        store["_debug_alerts"] = False
-        _LOGGER.warning("[DEBUG] WS message notifications disabled")
-
-    hass.services.async_register(DOMAIN, "enable_debug_alerts", _async_enable_debug_alerts)
-    hass.services.async_register(DOMAIN, "disable_debug_alerts", _async_disable_debug_alerts)
-
-    # Cavity Light service
-    async def _async_set_cavity_light_mode(call):
-        """Set cavity light brightness mode."""
-        device_id = call.data.get("device_id")
-        service_id = call.data.get("service_id")
-        mode = call.data.get("mode")
-        
-        if not device_id or not service_id or not mode:
-            _LOGGER.error("Missing required parameters for set_cavity_light_mode")
-            return
-        
-        client = bucket.get("client") or bucket.get("ws")
-        if client:
-            await client.async_set_mode(device_id, service_id, mode)
-            _LOGGER.info("Cavity light mode set: device=%s service=%s mode=%s", device_id[:8], service_id[:8], mode)
-        else:
-            _LOGGER.error("WebSocket client not available")
-
-    hass.services.async_register(DOMAIN, "set_cavity_light_mode", _async_set_cavity_light_mode)
-
     # Register the SmartHQ LLM API once per HA instance (shared across entries).
     root = hass.data.setdefault(DOMAIN, {})
     if not root.get("_llm_unregister"):
@@ -453,43 +237,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             root["_llm_unregister"] = llm.async_register_api(
                 hass, SmartHQLLMAPI(hass)
             )
-            _LOGGER.info("[INIT] Registered SmartHQ LLM API")
+            _LOGGER.debug("[INIT] Registered SmartHQ LLM API")
         except Exception as err:  # noqa: BLE001 - LLM API is optional
             _LOGGER.warning("[INIT] SmartHQ LLM API registration skipped: %s", err)
 
     # Load platforms
-    _LOGGER.info("[INIT] Loading platforms: %s", PLATFORMS)
+    _LOGGER.debug("[INIT] Loading platforms: %s", PLATFORMS)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    _LOGGER.info("[INIT] Platforms loaded successfully")
+    _LOGGER.debug("[INIT] Platforms loaded successfully")
 
-    # Reload this entry only when its user-facing options actually change.
-    #
-    # Update listeners fire on ANY config-entry update, including when HA's
-    # OAuth2Session persists a freshly refreshed access token into entry.data
-    # (~hourly). Reloading on those token refreshes tore down and rebuilt every
-    # platform, briefly marking all entities `unavailable`. Capture the current
-    # options in a closure and skip the reload when they're unchanged (i.e. the
-    # update was a silent token refresh, not an options edit). The closure is
-    # scoped to this async_setup_entry call, so after a reload the new setup
-    # naturally starts with fresh options — no stale state possible.
-    _last_options: dict = dict(entry.options)
-
-    async def _async_options_updated(
-        hass: HomeAssistant, entry: ConfigEntry
-    ) -> None:
-        nonlocal _last_options
-        if dict(entry.options) == _last_options:
-            _LOGGER.debug(
-                "SmartHQ entry updated without an options change "
-                "(likely a token refresh); skipping reload"
-            )
-            return
-        _last_options = dict(entry.options)
-        await hass.config_entries.async_reload(entry.entry_id)
-
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
-
-    _LOGGER.info("SmartHQ setup complete (devices=%d)", len(store))
+    _LOGGER.debug("SmartHQ setup complete (devices=%d)", len(store))
     return True
 
 
@@ -526,7 +283,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if callable(unregister):
             try:
                 unregister()
-                _LOGGER.info("[UNLOAD] Unregistered SmartHQ LLM API")
+                _LOGGER.debug("[UNLOAD] Unregistered SmartHQ LLM API")
             except Exception as e:  # noqa: BLE001
                 _LOGGER.debug("LLM API unregister error: %s", e)
         root.pop("_llm_confirmations", None)
