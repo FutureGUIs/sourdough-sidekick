@@ -179,7 +179,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
         if label_info:
             entity._attr_name, entity._sidekick_role, entity._attr_icon = label_info
 
-    _LOGGER.info("[NUMBER] Registering %d number entities", len(entities))
+    _LOGGER.debug("[NUMBER] Registering %d number entities", len(entities))
     if entities:
         async_add_entities(entities, update_before_add=False)
 
@@ -567,7 +567,7 @@ class SmartHQDishdrawerDelayStartNumber(_SmartHQNumberBase):
 
     async def async_set_native_value(self, value: float) -> None:
         self._pending()["delay_start"] = value
-        _LOGGER.info("[DISHDRAWER_DELAY] Delay start set to %s min", value)
+        _LOGGER.debug("[DISHDRAWER_DELAY] Delay start set to %s min", value)
         self.async_write_ha_state()
 
 
@@ -624,7 +624,7 @@ def _make_cooking_numbers(hass, entry, device_id: str, dev_name: str, services_l
     if has_smoke_level:
         pass  # Smoke Level is now handled as a select in select.py (SmartHQSmokeLevelSelect)
 
-    _LOGGER.info(
+    _LOGGER.debug(
         "[COOKING_NUMBERS] device=%s  cavity=%s cook_time=%s probe=%s smoke=%s → %d entities",
         device_id[:8], has_cavity_temp, has_cook_time, has_probe_temp, has_smoke_level, len(entities),
     )
@@ -779,7 +779,7 @@ class SmartHQCookTimeNumber(_SmartHQSmokerBase):
 
     async def async_set_native_value(self, value: float) -> None:
         self._pending()["cook_time_min"] = int(value)
-        _LOGGER.info("[COOK_TIME] Set to %s min", int(value))
+        _LOGGER.debug("[COOK_TIME] Set to %s min", int(value))
         self.async_write_ha_state()
 
 
@@ -814,5 +814,5 @@ class SmartHQSmokeLevelNumber(_SmartHQSmokerBase):
 
     async def async_set_native_value(self, value: float) -> None:
         self._pending()["smoke_level"] = int(value)
-        _LOGGER.info("[SMOKE_LEVEL] Set to %s", int(value))
+        _LOGGER.debug("[SMOKE_LEVEL] Set to %s", int(value))
         self.async_write_ha_state()

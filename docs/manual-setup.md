@@ -31,7 +31,7 @@ Entity IDs may change because this is a new integration entry. Regenerate the da
 - Wi-Fi/device firmware update entities, current/available versions, status tracking, and manual Install actions. Installation is sent only after a fresh online/idle/enabled/capability check; reboot disconnections never resend the install command. Completion requires a confirmed changed firmware version. There are no automatic firmware installations.
 - Original S-shaped brand icon and light/dark wordmarks matching the product website.
 
-SmartHQ remains the actual account/API provider. Its hostnames and `cloud.smarthq.*` protocol tokens intentionally remain unchanged. Home Assistant actions now use `sourdough_sidekick`, such as `sourdough_sidekick.diagnose`.
+SmartHQ remains the actual account/API provider. Its hostnames and `cloud.smarthq.*` protocol tokens intentionally remain unchanged. Home Assistant actions use the `sourdough_sidekick` domain.
 
 ## Dashboard and theme
 

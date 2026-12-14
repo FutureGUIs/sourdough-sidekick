@@ -120,5 +120,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "websocket_unavailable": {
+      "title": "Sourdough Sidekick cannot reach SmartHQ",
+      "description": "The live connection to SmartHQ has failed {failures} times in a row (last error: {error}). Check your internet connection, the SmartHQ service status, and that the integration's account authorization is still valid. The integration keeps retrying in the background and removes this issue when it reconnects."
+    }
   }
 }

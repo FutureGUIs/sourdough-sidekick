@@ -1,17 +1,3 @@
-dump:
-  name: Dump cached Sourdough Sidekick data
-  description: >
-    Log current devices, presence, and settings for troubleshooting.
-    If entry_id is omitted, dumps all Sourdough Sidekick entries.
-  fields:
-    entry_id:
-      name: Config entry ID
-      description: Optional Sourdough Sidekick config entry_id to dump.
-      example: 1a2b3c4d5e6f7g8h9i0j
-      required: false
-      selector:
-        text:
-
 set_cavity_light_mode:
   name: Set Cavity Light Mode
   description: Set the brightness mode for the smoker's cavity light

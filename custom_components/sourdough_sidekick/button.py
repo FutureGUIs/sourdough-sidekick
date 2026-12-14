@@ -281,7 +281,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 unique_id=make_unique_id(device_id, device_id, "start_cooking"),
             ))
 
-    _LOGGER.info("[BUTTON] Registering %d button entities", len(entities))
+    _LOGGER.debug("[BUTTON] Registering %d button entities", len(entities))
     if entities:
         async_add_entities(entities, update_before_add=False)
 
@@ -413,7 +413,7 @@ class SmartHQTriggerButton(_SmartHQButtonBase):
                 command_type=CMD_TRIGGER_DO,
                 command_params={},
             )
-            _LOGGER.info("[TRIGGER] ✓ Sent trigger.do for %s", self._attr_name)
+            _LOGGER.debug("[TRIGGER] ✓ Sent trigger.do for %s", self._attr_name)
         except Exception as exc:
             _LOGGER.error("[TRIGGER] ✗ Failed for %s: %s", self._attr_name, exc)
 
@@ -449,7 +449,7 @@ class SmartHQHotWaterPresetButton(_SmartHQButtonBase):
                 command_type=CMD_TEMPERATURE_SET,
                 command_params={"fahrenheit": self._fahrenheit},
             )
-            _LOGGER.info("[HOTWATER_PRESET] ✓ Sent %s°F for %s", self._fahrenheit, self._attr_name)
+            _LOGGER.debug("[HOTWATER_PRESET] ✓ Sent %s°F for %s", self._fahrenheit, self._attr_name)
         except Exception as exc:
             _LOGGER.error("[HOTWATER_PRESET] ✗ Failed for %s: %s", self._attr_name, exc)
 
@@ -476,7 +476,7 @@ class SmartHQFirmwareUpgradeButton(_SmartHQButtonBase):
                 command_type=CMD_FIRMWARE_UPGRADE,
                 params={},
             )
-            _LOGGER.info("[FW_UPGRADE] Sent firmware.v1.upgrade for %s", self._attr_name)
+            _LOGGER.debug("[FW_UPGRADE] Sent firmware.v1.upgrade for %s", self._attr_name)
         else:
             _LOGGER.error("[FW_UPGRADE] WebSocket client not available")
 
@@ -557,7 +557,7 @@ class SmartHQCoffeeBrewerButton(_SmartHQButtonBase):
             service_device_type=svc.get("serviceDeviceType", ""),
             command=command,
         )
-        _LOGGER.info("[COFFEE] ✓ Sent %s command", self._button_type.upper())
+        _LOGGER.debug("[COFFEE] ✓ Sent %s command", self._button_type.upper())
 
 
 class SmartHQStartCookingButton(_SmartHQButtonBase):
@@ -646,12 +646,12 @@ class SmartHQStartCookingButton(_SmartHQButtonBase):
                         raw_min = svc_snap.get("value")
                         if raw_min is not None:
                             timer_value = int(raw_min)
-            _LOGGER.info(
+            _LOGGER.debug(
                 "[START_COOKING] Warm mode params from warm.auto snapshot: temp=%s°F duration=%smin",
                 temp_value, timer_value,
             )
 
-        _LOGGER.info(
+        _LOGGER.debug(
             "[START_COOKING] Device %s: mode=%s temp=%s timer=%s probe=%s smoke=%s "
             "probe_based=%s warm=%s doneness=%s option=%s numeric=%s",
             self._device_id[:8], mode_token, temp_value, timer_value,
@@ -673,7 +673,7 @@ class SmartHQStartCookingButton(_SmartHQButtonBase):
                 cook_option=cook_option,
                 numeric_option=numeric_option,
             )
-            _LOGGER.info("[START_COOKING] ✓ Settings sent to device %s", self._device_id[:8])
+            _LOGGER.debug("[START_COOKING] ✓ Settings sent to device %s", self._device_id[:8])
 
             # Persist last sent mode; clear one-shot pending params
             if mode_token:
@@ -730,7 +730,7 @@ class SmartHQStartCookingButton(_SmartHQButtonBase):
                             command_type=CMD_TEMP_SET,
                             command_params={"fahrenheit": float(f_val)},
                         )
-                        _LOGGER.info("[START_COOKING] ✓ warm.auto temp sent: %s°F", f_val)
+                        _LOGGER.debug("[START_COOKING] ✓ warm.auto temp sent: %s°F", f_val)
                     except Exception as exc:
                         _LOGGER.error("[START_COOKING] warm.auto temp failed: %s", exc)
 
@@ -746,7 +746,7 @@ class SmartHQStartCookingButton(_SmartHQButtonBase):
                             command_type=CMD_INT_SET,
                             command_params={"value": int(val)},
                         )
-                        _LOGGER.info("[START_COOKING] ✓ warm.auto duration sent: %s min", val)
+                        _LOGGER.debug("[START_COOKING] ✓ warm.auto duration sent: %s min", val)
                     except Exception as exc:
                         _LOGGER.error("[START_COOKING] warm.auto duration failed: %s", exc)
 
@@ -771,7 +771,7 @@ class SmartHQDishwasherStateButton(_SmartHQButtonBase):
         }.get(label, "mdi:gesture-tap-button")
 
     async def async_press(self) -> None:
-        _LOGGER.info("[DISHWASHER_BTN] %s: %s", self._attr_name, self._command_type)
+        _LOGGER.debug("[DISHWASHER_BTN] %s: %s", self._attr_name, self._command_type)
         try:
             await self._ws.async_dishwasher_state_command(
                 device_id=self._device_id,
@@ -798,7 +798,7 @@ class SmartHQAdvantiumButton(_SmartHQButtonBase):
         self._attr_icon = icon
 
     async def async_press(self) -> None:
-        _LOGGER.info("[ADVANTIUM_BTN] %s: %s", self._attr_name, self._command_type)
+        _LOGGER.debug("[ADVANTIUM_BTN] %s: %s", self._attr_name, self._command_type)
         try:
             await self._ws.async_advantium_command(
                 device_id=self._device_id,

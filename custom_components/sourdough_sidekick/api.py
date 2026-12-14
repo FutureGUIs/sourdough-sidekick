@@ -170,7 +170,7 @@ class SmartHQApi:
             "command": command,
         }
         
-        _LOGGER.info(
+        _LOGGER.debug(
             "[REST_CMD] POST /v2/command: device=%s, serviceType=%s, command=%s",
             device_id[:8],
             service_type,
@@ -180,7 +180,7 @@ class SmartHQApi:
         
         try:
             result = await self._request_json("POST", url, json=payload)
-            _LOGGER.info("[REST_CMD] ✓ Command successful: %s", result)
+            _LOGGER.debug("[REST_CMD] ✓ Command successful: %s", result)
             return result
         except SmartHQError as e:
             _LOGGER.error("[REST_CMD] ✗ Command failed: %s", e)
@@ -597,7 +597,7 @@ class SmartHQApi:
         Toggle a boolean rule/setting. To absorb schema differences per tenant
         try various variations sequentially and consider first 2xx response as success.
         """
-        _LOGGER.info("[API] Setting %s/%s to %s", device_id[:8], rule_id, enabled)
+        _LOGGER.debug("[API] Setting %s/%s to %s", device_id[:8], rule_id, enabled)
         
         def _body(variant: str) -> Dict[str, Any]:
             base = {"kind": "device#setting"}
@@ -633,7 +633,7 @@ class SmartHQApi:
             _LOGGER.debug("[API] Trying %s %s with body: %s", method, url, body)
             try:
                 resp = await self._request_json(method, url, json=body)
-                _LOGGER.info(
+                _LOGGER.debug(
                     "[API] ✓ Setting succeeded: %s %s (variant=%s) -> %s",
                     method, url_fmt, variant, str(resp)[:200],
                 )

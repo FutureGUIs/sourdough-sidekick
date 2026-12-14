@@ -447,7 +447,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 rep = food_svcs[0]
                 rep_id = rep.get("id") or rep.get("serviceId") or ""
                 all_domains = [s.get("domainType") or "" for s in food_svcs]
-                _LOGGER.info(
+                _LOGGER.debug(
                     "[COOK_MODE_DOMAINS] device=%s total_cooking_svcs=%d food_svcs=%d domains=%s",
                     device_id[:8], len(cooking_mode_svcs), len(food_svcs),
                     [d.split(".")[-1] for d in all_domains],
@@ -681,7 +681,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 unique_id=make_unique_id(device_id, rep_id, "dishdrawer_option"),
             ))
 
-    _LOGGER.info("[SELECT] Registering %d select entities", len(entities))
+    _LOGGER.debug("[SELECT] Registering %d select entities", len(entities))
     if entities:
         async_add_entities(entities, update_before_add=False)
 
@@ -1124,7 +1124,7 @@ class SmartHQCookingModeSelect(SelectEntity):
                     pending["numeric_option"] = app_def["numeric_option"]
 
         if svc_for_token or app_def:
-            _LOGGER.info(
+            _LOGGER.debug(
                 "[COOK_MODE] Pending: %s → %s  defaults: temp=%s°F time=%smin "
                 "doneness=%s option=%s numeric=%s",
                 option, token,
@@ -1133,7 +1133,7 @@ class SmartHQCookingModeSelect(SelectEntity):
                 pending.get("numeric_option"),
             )
         else:
-            _LOGGER.info("[COOK_MODE] Pending selection: %s → %s", option, token)
+            _LOGGER.debug("[COOK_MODE] Pending selection: %s → %s", option, token)
 
         # Notify all param entities (time, temp, doneness, option, quantity) to
         # re-render immediately with the new defaults.
@@ -1272,7 +1272,7 @@ class SmartHQCookDonenessSelect(_SmartHQCookParamSelectBase):
         # Map display name back to token
         token = next((lvl for lvl in levels if _pretty(lvl) == option), option)
         self._pending_params()["doneness_level"] = token
-        _LOGGER.info("[COOK_DONENESS] Set to %s (%s)", option, token)
+        _LOGGER.debug("[COOK_DONENESS] Set to %s (%s)", option, token)
         self.schedule_update_ha_state()
 
     @callback
@@ -1330,7 +1330,7 @@ class SmartHQCookOptionSelect(_SmartHQCookParamSelectBase):
         except (ValueError, IndexError):
             raw = option
         self._pending_params()["cook_option"] = raw
-        _LOGGER.info("[COOK_OPTION] Set to %s (%s)", option, raw)
+        _LOGGER.debug("[COOK_OPTION] Set to %s (%s)", option, raw)
         self.schedule_update_ha_state()
 
     @callback
@@ -1427,7 +1427,7 @@ class SmartHQCookNumericOptionSelect(_SmartHQCookParamSelectBase):
             return
         val = self._value_for_label(svc, option)
         self._pending_params()["numeric_option"] = val
-        _LOGGER.info("[COOK_NUMERIC] Set to %s (%s)", option, val)
+        _LOGGER.debug("[COOK_NUMERIC] Set to %s (%s)", option, val)
         self.schedule_update_ha_state()
 
     @callback
@@ -1508,7 +1508,7 @@ class SmartHQSmokeLevelSelect(_SmartHQCookParamSelectBase):
         if val is None:
             return
         self._pending_params()["smoke_level"] = val
-        _LOGGER.info("[SMOKE_LEVEL] Set to %s (%s)", option, val)
+        _LOGGER.debug("[SMOKE_LEVEL] Set to %s (%s)", option, val)
         self.schedule_update_ha_state()
 
     @callback
@@ -1760,7 +1760,7 @@ class SmartHQCoffeeBrewerSelect(SelectEntity):
             idx = self._attr_options.index(option)
             settings["grind"] = self._int_values[idx]
             settings["grind_baseline"] = live.get("grindTimeDelta")
-        _LOGGER.info("[COFFEE] Set %s -> %s", self._select_type, option)
+        _LOGGER.debug("[COFFEE] Set %s -> %s", self._select_type, option)
         self.schedule_update_ha_state()
 
     async def async_added_to_hass(self) -> None:
@@ -2570,7 +2570,7 @@ class SmartHQDishdrawerModeLegacyOptionSelect(SelectEntity):
             _LOGGER.warning("[DISHDRAWER_OPTION] Unknown option: %s", option)
             return
         self._pending()["option_token"] = token
-        _LOGGER.info("[DISHDRAWER_OPTION] Pending option set: %s → %s", option, token)
+        _LOGGER.debug("[DISHDRAWER_OPTION] Pending option set: %s → %s", option, token)
         self.schedule_update_ha_state()
 
     async def async_added_to_hass(self) -> None:
@@ -2742,7 +2742,7 @@ class SmartHQCookTargetMethodSelect(SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         self._pending()["is_probe_based"] = (option == "Probe Temp")
-        _LOGGER.info(
+        _LOGGER.debug(
             "[COOK_TARGET] Device %s: method=%s",
             self._device_id[:8], option,
         )
@@ -2908,7 +2908,7 @@ class SmartHQSmokerTempSelect(_SmartHQSmokerTempSelectBase):
         val = float(option.replace("\u00b0F", "").replace("\u00b0C", "").strip())
         f_val = int(self._display_to_f(val))
         self._pending()["smoker_temp_f"] = f_val
-        _LOGGER.info("[SMOKER_TEMP_SELECT] Set to %s\u00b0F (display: %s)", f_val, option)
+        _LOGGER.debug("[SMOKER_TEMP_SELECT] Set to %s\u00b0F (display: %s)", f_val, option)
         self.async_write_ha_state()
 
 
@@ -2952,7 +2952,7 @@ class SmartHQProbeTargetSelect(_SmartHQSmokerTempSelectBase):
         val = float(option.replace("\u00b0F", "").replace("\u00b0C", "").strip())
         f_val = int(self._display_to_f(val))
         self._pending()["probe_target_f"] = f_val
-        _LOGGER.info("[PROBE_TARGET_SELECT] Set to %s\u00b0F (display: %s)", f_val, option)
+        _LOGGER.debug("[PROBE_TARGET_SELECT] Set to %s\u00b0F (display: %s)", f_val, option)
         self.async_write_ha_state()
 
 
@@ -3006,7 +3006,7 @@ class SmartHQCookTimeHoursSelect(_SmartHQCookParamSelectBase):
         p = self._pending_params()
         mins = int(p.get("cook_time_min", 0)) % 60
         p["cook_time_min"] = hours * 60 + mins
-        _LOGGER.info("[COOK_TIME_H] %sh \u2192 total=%s min", hours, hours * 60 + mins)
+        _LOGGER.debug("[COOK_TIME_H] %sh \u2192 total=%s min", hours, hours * 60 + mins)
         self.schedule_update_ha_state()
 
 
@@ -3049,7 +3049,7 @@ class SmartHQCookTimeMinutesSelect(_SmartHQCookParamSelectBase):
         p = self._pending_params()
         hours = int(p.get("cook_time_min", 0)) // 60
         p["cook_time_min"] = hours * 60 + mins
-        _LOGGER.info("[COOK_TIME_MIN] %s min \u2192 total=%s min", mins, hours * 60 + mins)
+        _LOGGER.debug("[COOK_TIME_MIN] %s min \u2192 total=%s min", mins, hours * 60 + mins)
         self.schedule_update_ha_state()
 
 
@@ -3192,7 +3192,7 @@ class SmartHQAutoWarmHoursSelect(_SmartHQAutoWarmSelectBase):
         mins = p["minutes"] if "minutes" in p else (self._get_total_minutes() or 0) % 60
         p["hours"] = hours
         await self._send_total(hours * 60 + mins)
-        _LOGGER.info("[WARM_TIME_H] %sh \u2192 total=%s min", hours, hours * 60 + mins)
+        _LOGGER.debug("[WARM_TIME_H] %sh \u2192 total=%s min", hours, hours * 60 + mins)
 
 
 class SmartHQAutoWarmMinutesSelect(_SmartHQAutoWarmSelectBase):
@@ -3224,7 +3224,7 @@ class SmartHQAutoWarmMinutesSelect(_SmartHQAutoWarmSelectBase):
         hours = p["hours"] if "hours" in p else max(0, (self._get_total_minutes() or 0) // 60)
         p["minutes"] = mins
         await self._send_total(hours * 60 + mins)
-        _LOGGER.info("[WARM_TIME_MIN] %s min \u2192 total=%s min", mins, hours * 60 + mins)
+        _LOGGER.debug("[WARM_TIME_MIN] %s min \u2192 total=%s min", mins, hours * 60 + mins)
 
 
 # ---------------------------------------------------------------------------
@@ -3341,7 +3341,7 @@ class SmartHQIntegerTimeSingleSelect(_SmartHQIntegerTimeBase):
     async def async_select_option(self, option: str) -> None:
         val = int(option.split()[0])
         val = max(self._svc_min, min(self._svc_max, val))
-        _LOGGER.info("[INT_TIME_SINGLE] %s %s → value=%s", val, self._unit, val)
+        _LOGGER.debug("[INT_TIME_SINGLE] %s %s → value=%s", val, self._unit, val)
         await self._send_value(val)
 
 
@@ -3388,7 +3388,7 @@ class SmartHQIntegerTimeSplitHoursSelect(_SmartHQIntegerTimeBase):
         mins = p["minutes"] if "minutes" in p else (self._get_value() or 0) % 60
         p["hours"] = hours
         total = max(self._svc_min, min(self._svc_max, hours * 60 + mins))
-        _LOGGER.info("[INT_TIME_H] %sh → total=%s min", hours, total)
+        _LOGGER.debug("[INT_TIME_H] %sh → total=%s min", hours, total)
         await self._send_value(total)
 
 
@@ -3430,6 +3430,6 @@ class SmartHQIntegerTimeSplitMinutesSelect(_SmartHQIntegerTimeBase):
         hours = p["hours"] if "hours" in p else (self._get_value() or 0) // 60
         p["minutes"] = mins
         total = max(self._svc_min, min(self._svc_max, hours * 60 + mins))
-        _LOGGER.info("[INT_TIME_MIN] %s min → total=%s min", mins, total)
+        _LOGGER.debug("[INT_TIME_MIN] %s min → total=%s min", mins, total)
         await self._send_value(total)
 

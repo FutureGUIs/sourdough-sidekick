@@ -219,7 +219,7 @@ class _GetAppliancesTool(llm.Tool):
     async def async_call(
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
-        _LOGGER.info("[LLM_TOOL] sourdough_sidekick_list_appliances called")
+        _LOGGER.debug("[LLM_TOOL] sourdough_sidekick_list_appliances called")
         appliances = []
         for _entry_id, _bucket, device_id, device in _iter_appliances(hass):
             info = device.get("info") or {}
@@ -260,7 +260,7 @@ class _GetApplianceStatusTool(llm.Tool):
         self, hass: HomeAssistant, tool_input: llm.ToolInput, llm_context: llm.LLMContext
     ) -> JsonObjectType:
         query = tool_input.tool_args.get("appliance", "")
-        _LOGGER.info("[LLM_TOOL] sourdough_sidekick_get_appliance_status called appliance=%r", query)
+        _LOGGER.debug("[LLM_TOOL] sourdough_sidekick_get_appliance_status called appliance=%r", query)
         matches = _resolve_appliances(hass, query)
         if not matches:
             return {"success": False, "error": f"No appliance matched '{query}'."}
@@ -324,7 +324,7 @@ class _ControlApplianceTool(llm.Tool):
         entity_id = (args.get("entity_id") or "").strip()
         value = args.get("value")
         confirm_token = args.get("confirm_token")
-        _LOGGER.info(
+        _LOGGER.debug(
             "[LLM_TOOL] sourdough_sidekick_control_appliance called entity=%s value=%r has_token=%s",
             entity_id,
             value,
@@ -402,7 +402,7 @@ class _ControlApplianceTool(llm.Tool):
             )
             return {"success": False, "error": f"Failed to control appliance: {err}"}
 
-        _LOGGER.info(
+        _LOGGER.debug(
             "[LLM_TOOL] sourdough_sidekick_control_appliance applied %s.%s entity=%s value=%r",
             svc_domain,
             service,

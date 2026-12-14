@@ -170,7 +170,7 @@ async def async_setup_entry(
                         unique_id=uid,
                     ))
 
-    _LOGGER.info("[CLIMATE] Registering %d climate entities", len(entities))
+    _LOGGER.debug("[CLIMATE] Registering %d climate entities", len(entities))
     if entities:
         async_add_entities(entities, update_before_add=False)
 

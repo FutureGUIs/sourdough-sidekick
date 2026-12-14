@@ -231,7 +231,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 unique_id=uid,
             ))
 
-    _LOGGER.info("[SWITCH] Registering %d switch entities", len(entities))
+    _LOGGER.debug("[SWITCH] Registering %d switch entities", len(entities))
     if entities:
         async_add_entities(entities, update_before_add=False)
 
@@ -312,13 +312,13 @@ class SmartHQToggleSwitch(_SmartHQSwitchBase):
         return False
 
     async def async_turn_on(self, **kwargs):
-        _LOGGER.info("[TOGGLE] ON: %s", self._attr_name)
+        _LOGGER.debug("[TOGGLE] ON: %s", self._attr_name)
         await self._ws.async_set_toggle(device_id=self._device_id, service_id=self._service_id, on=True)
         self._attr_is_on = True
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs):
-        _LOGGER.info("[TOGGLE] OFF: %s", self._attr_name)
+        _LOGGER.debug("[TOGGLE] OFF: %s", self._attr_name)
         await self._ws.async_set_toggle(device_id=self._device_id, service_id=self._service_id, on=False)
         self._attr_is_on = False
         self.async_write_ha_state()
@@ -352,7 +352,7 @@ class SmartHQModeSwitch(_SmartHQSwitchBase):
         return True
 
     async def async_turn_on(self, **kwargs):
-        _LOGGER.info("[MODE_SWITCH] ON: %s", self._attr_name)
+        _LOGGER.debug("[MODE_SWITCH] ON: %s", self._attr_name)
         try:
             await self._ws.async_set_mode(self._device_id, self._service_id, "cloud.smarthq.type.mode.on")
             self.async_write_ha_state()
@@ -360,7 +360,7 @@ class SmartHQModeSwitch(_SmartHQSwitchBase):
             _LOGGER.error("[MODE_SWITCH] Error ON %s: %s", self._attr_name, exc)
 
     async def async_turn_off(self, **kwargs):
-        _LOGGER.info("[MODE_SWITCH] OFF: %s", self._attr_name)
+        _LOGGER.debug("[MODE_SWITCH] OFF: %s", self._attr_name)
         try:
             await self._ws.async_set_mode(self._device_id, self._service_id, "cloud.smarthq.type.mode.off")
             self.async_write_ha_state()
@@ -395,14 +395,14 @@ class SmartHQLaundryToggleSwitch(_SmartHQSwitchBase):
         return {"cycle": cycle.split(".")[-1].upper() if cycle else None}
 
     async def async_turn_on(self, **kwargs):
-        _LOGGER.info("[LAUNDRY_TOGGLE_V2] ON: %s", self._attr_name)
+        _LOGGER.debug("[LAUNDRY_TOGGLE_V2] ON: %s", self._attr_name)
         await self._ws.async_set_laundry_toggle_v2(
             device_id=self._device_id, service_id=self._service_id, on=True
         )
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs):
-        _LOGGER.info("[LAUNDRY_TOGGLE_V2] OFF: %s", self._attr_name)
+        _LOGGER.debug("[LAUNDRY_TOGGLE_V2] OFF: %s", self._attr_name)
         await self._ws.async_set_laundry_toggle_v2(
             device_id=self._device_id, service_id=self._service_id, on=False
         )
@@ -527,7 +527,7 @@ class SmartHQSettingSwitch(SwitchEntity):
     # ------------------------------------------------------------------
 
     async def async_turn_on(self, **kwargs):
-        _LOGGER.info("[SETTING_SW] ON: %s (rule=%s)", self._title, self._rule_id)
+        _LOGGER.debug("[SETTING_SW] ON: %s (rule=%s)", self._title, self._rule_id)
         ok = await self._api.async_set_setting(self._device_id, self._rule_id, True)
         if ok:
             self._current = True
@@ -536,7 +536,7 @@ class SmartHQSettingSwitch(SwitchEntity):
             self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs):
-        _LOGGER.info("[SETTING_SW] OFF: %s (rule=%s)", self._title, self._rule_id)
+        _LOGGER.debug("[SETTING_SW] OFF: %s (rule=%s)", self._title, self._rule_id)
         ok = await self._api.async_set_setting(self._device_id, self._rule_id, False)
         if ok:
             self._current = False

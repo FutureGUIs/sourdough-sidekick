@@ -123,7 +123,7 @@ async def async_setup_entry(
                         unique_id=uid,
                     ))
 
-    _LOGGER.info("[WATER_HEATER] Registering %d water heater entities", len(entities))
+    _LOGGER.debug("[WATER_HEATER] Registering %d water heater entities", len(entities))
     if entities:
         async_add_entities(entities, update_before_add=False)
 

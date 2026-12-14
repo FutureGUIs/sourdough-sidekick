@@ -32,7 +32,7 @@ Or add it manually:
 4. Restart Home Assistant.
 5. Go to **Settings → Devices & services → Add integration → Sourdough Sidekick**.
 
-HACS installs only `custom_components/sourdough_sidekick`. The optional theme, dashboard helper, and notification blueprint require the additional steps below. This repository is a HACS custom repository; it is not yet included in the default marketplace catalog.
+HACS installs only `custom_components/sourdough_sidekick`. The optional theme, dashboard helper, and notification blueprint require the additional steps below. Until it is accepted into the default catalog, add this repository to HACS as a custom repository.
 
 ### Existing manual installations
 
@@ -85,7 +85,8 @@ The integration does not change any other integration's settings, create automat
 - Missing controls can mean the public API does not expose that feature; the app may have additional capabilities.
 - For brightness or sound, the integration only offers device-advertised options. An explicitly disabled setting remains blocked.
 - Cancel the active appliance mode before attempting firmware installation.
-- The `sourdough_sidekick.diagnose` action can inspect advertised services. Remove secrets and account/device identifiers before sharing output.
+- For troubleshooting, use **Download diagnostics** on the integration (Settings > Devices & services > Sourdough Sidekick). Account and device identifiers are redacted, and the integration never logs or stores your tokens in it.
+- If the live connection to SmartHQ keeps failing, a repair issue appears under Settings > System > Repairs and clears itself when the connection recovers.
 - Report problems in [GitHub Issues](https://github.com/FutureGUIs/sourdough-sidekick/issues).
 
 ## Development and validation

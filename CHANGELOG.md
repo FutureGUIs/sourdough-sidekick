@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.8.1
+
+Follow-up sweep for the same kinds of issues raised in the default-repository review.
+
+- **Diagnostics instead of debug actions.** Removed the `dump`, `diagnose`, `alert_snapshot`, `enable_debug_alerts` and `disable_debug_alerts` actions, which wrote the full device store (including account, adapter and gateway IDs) to warning-level logs and to notifications, and two of which did nothing. Use **Download diagnostics** on the integration instead; identifiers are redacted.
+- **Repair issue instead of a notification** when the live SmartHQ connection keeps failing. It shows the error type only and is removed automatically when the connection recovers.
+- **Uses Home Assistant's shared HTTP session** for the WebSocket instead of creating its own, and runs the connection as a Home Assistant background task so it stops cleanly.
+- **Quieter logs:** routine messages (connections, subscriptions, commands) are now debug level.
+- The remaining `set_cavity_light_mode` action is registered once at startup with a validated schema, and reports an error for unknown devices instead of only logging it.
+- Fixed the WebSocket client using a separate state store when the device list was empty at startup.
+
 ## 1.8.0
 
 Changes from the Home Assistant default-repository review.
