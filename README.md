@@ -67,6 +67,18 @@ See [manual setup and extras](docs/manual-setup.md).
 
 No firmware is installed automatically. The explicit Install action refreshes device state, requires a supported/enabled firmware service and an online, idle device, and monitors the result. It does not resend an install command after a reboot disconnection.
 
+## Assist and AI conversation agents
+
+The integration's entities work with Assist like any other Home Assistant entities. Nothing is exposed automatically: choose which Sidekick entities Assist can see under **Settings > Voice assistants > Expose**.
+
+The integration also registers an optional LLM API named **Sourdough Sidekick** for AI conversation agents (OpenAI, Google Generative AI, Ollama and others). It is off until you turn it on in the agent's own settings, under the agent's **Control Home Assistant** options. It adds three tools:
+
+- `sourdough_sidekick_list_appliances` lists the connected appliances (read-only).
+- `sourdough_sidekick_get_appliance_status` returns an appliance's status and its controllable entities and options (read-only).
+- `sourdough_sidekick_control_appliance` changes one of the integration's own entities through the standard Home Assistant actions. Locks, alarms, cameras and other sensitive domains are refused, and heating appliances need a second, confirmed call.
+
+The integration does not change any other integration's settings, create automations, or send messages.
+
 ## Troubleshooting
 
 - Ensure the Sidekick is online in the official SmartHQ app.
@@ -83,7 +95,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q custom_components/sourdough_sidekick
 ```
 
-There are 39 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
+There are 60 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
 
 Read the [changelog](CHANGELOG.md) for version history.
 

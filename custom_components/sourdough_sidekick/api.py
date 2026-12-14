@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 
@@ -24,7 +26,47 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class SmartHQError(Exception):
-    """API error wrapper."""
+    """API error wrapper. Messages never include credentials or response bodies."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+_SECRET_PARAM_RE = re.compile(r"((?:access_|refresh_|id_)?token|code|secret|password)=[^&\s\"']+", re.IGNORECASE)
+_BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
+
+
+def redact(text: Any) -> str:
+    """Strip tokens and other credentials from text before logging it."""
+    text = _SECRET_PARAM_RE.sub(r"\1=REDACTED", str(text))
+    return _BEARER_RE.sub(r"\1REDACTED", text)
+
+
+def safe_url(url: str) -> str:
+    """scheme://host/path without the query string (which can carry tokens)."""
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return "<url>"
+    return f"{parts.scheme}://{parts.hostname or ''}{parts.path}"
+
+
+def safe_host(url: str) -> str:
+    try:
+        return urlsplit(str(url)).hostname or "<unknown host>"
+    except ValueError:
+        return "<unknown host>"
+
+
+def describe_error(err: BaseException) -> str:
+    """Error type plus HTTP status when known; never the message text.
+
+    aiohttp exceptions embed the request URL, and the SmartHQ WebSocket URL
+    carries the access token in its query string.
+    """
+    status = getattr(err, "status", None)
+    return f"{type(err).__name__} (HTTP {status})" if status else type(err).__name__
 
 
 def _is_2xx(status: int) -> bool:
@@ -55,9 +97,9 @@ class SmartHQApi:
         """Return a per-user WebSocket URL (contains access_token)."""
         url = "https://client.mysmarthq.com/v2/websocket"
         data = await self._request_json("GET", url)
-        ep = (data or {}).get("endpoint")
+        ep = (data or {}).get("endpoint") if isinstance(data, dict) else None
         if not ep or not isinstance(ep, str):
-            raise RuntimeError(f"Invalid websocket endpoint response: {data!r}")
+            raise SmartHQError("Invalid websocket endpoint response")
         return ep
 
     # ---------- OAuth session ----------
@@ -82,13 +124,14 @@ class SmartHQApi:
         headers["Authorization"] = f"Bearer {oauth.token['access_token']}"
         headers.setdefault("Accept", "application/json")
 
-        _LOGGER.debug("SmartHQ HTTP %s %s", method, url)
         resp = await session.request(method, url, headers=headers, **kwargs)
         text = await resp.text()
-        _LOGGER.debug("SmartHQ HTTP %s -> %s body: %s", method, resp.status, text[:500])
+        # Never log bodies: the websocket endpoint response contains the
+        # access token, and query strings can too.
+        _LOGGER.debug("SmartHQ HTTP %s %s -> %s (%d bytes)", method, safe_url(url), resp.status, len(text))
 
         if not _is_2xx(resp.status):
-            raise SmartHQError(f"{method} {url} -> {resp.status}: {text}")
+            raise SmartHQError(f"{method} {safe_url(url)} -> HTTP {resp.status}", status=resp.status)
 
         try:
             return json.loads(text)
@@ -643,102 +686,3 @@ class SmartHQApi:
             if sid:
                 out[sid] = svc.get("state") or {}
         return out
-    def build_snapshot_index(item: dict) -> dict:
-        """Convert services array to {serviceId: state}, {(type,domain): serviceId}."""
-        services = item.get("services") or []
-        svc_states: dict[str, dict] = {}
-        index: dict[tuple[str, str], str] = {}
-        for s in services:
-            sid = str(s.get("serviceId") or "")
-            stype = str(s.get("serviceType") or "")
-            dtype = str(s.get("domainType") or "")
-            state = s.get("state") or {}
-            if sid:
-                svc_states[sid] = state
-            if stype and dtype and sid:
-                index[(stype, dtype)] = sid
-        return {"raw": item, "services": svc_states, "index": index}
-
-    async def send_command(self, appliance_id: str, command: dict) -> bool:
-        """Send a control command to an appliance."""
-        try:
-            url = f"{self.base_url}/v1/appliance/{appliance_id}/control"
-            headers = {
-                "Authorization": f"Bearer {self.access_token}",
-                "Content-Type": "application/json"
-            }
-            
-            async with self.session.post(url, json=command, headers=headers) as response:
-                if response.status == 200:
-                    _LOGGER.debug(f"Command sent successfully to {appliance_id}: {command}")
-                    return True
-                else:
-                    error_text = await response.text()
-                    _LOGGER.error(f"Failed to send command: {response.status} - {error_text}")
-                    return False
-        except Exception as e:
-            _LOGGER.error(f"Error sending command: {e}")
-            return False
-
-    async def set_erd_value(self, appliance_id: str, erd_code: str, erd_value: any) -> bool:
-        """Set an ERD (Electronic Refrigerator Data) value for an appliance."""
-        command = {
-            "kind": "appliance#applianceCommand",
-            "code": erd_code,
-            "value": erd_value
-        }
-        return await self.send_command(appliance_id, command)
-
-    async def set_auto_warm(self, device_id: str, enabled: bool) -> bool:
-        """Set auto warm mode."""
-        try:
-            if not self.ws or self.ws.closed:
-                _LOGGER.warning("WebSocket not connected, reconnecting...")
-                await self.connect_websocket()
-            
-            # Generate Auto Warm setting command
-            command = {
-                "kind": "publish#erd",
-                "id": f"auto_warm_{device_id}_{enabled}",
-                "request": {
-                    "host": device_id,
-                    "method": "UPDATE",
-                    "path": "/erd/0x29",  # Auto Warm ERD code
-                    "data": {
-                        "erd_code": "0x29",
-                        "erd_value": 1 if enabled else 0
-                    }
-                }
-            }
-            
-            _LOGGER.debug(f"Sending auto warm command: {command}")
-            await self.ws.send_json(command)
-            
-            # Wait for response (5 second timeout)
-            response = await asyncio.wait_for(
-                self._wait_for_response(command["id"]),
-                timeout=5.0
-            )
-            
-            if response and response.get("success"):
-                _LOGGER.info(f"Auto warm set to {enabled} for device {device_id}")
-                return True
-            else:
-                _LOGGER.error(f"Failed to set auto warm: {response}")
-                return False
-                
-        except asyncio.TimeoutError:
-            _LOGGER.error("Timeout waiting for auto warm response")
-            return False
-        except Exception as e:
-            _LOGGER.error(f"Error setting auto warm: {e}")
-            return False
-
-    async def _wait_for_response(self, request_id: str):
-        """Wait for a specific response."""
-        # Wait for response logic (no modification needed if already implemented)
-        for _ in range(50):  # Check every 0.1s for 5 seconds
-            if hasattr(self, '_responses') and request_id in self._responses:
-                return self._responses.pop(request_id)
-            await asyncio.sleep(0.1)
-        return None
