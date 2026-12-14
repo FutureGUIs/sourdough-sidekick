@@ -97,7 +97,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q custom_components/sourdough_sidekick
 ```
 
-There are 58 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
+There are 74 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
 
 Read the [changelog](CHANGELOG.md) for version history.
 

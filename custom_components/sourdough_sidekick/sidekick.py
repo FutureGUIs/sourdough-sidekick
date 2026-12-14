@@ -27,6 +27,17 @@ def setting_label(domain, config=None):
     return None
 
 
+def offset_to_display(delta_f, fahrenheit):
+    """A temperature *offset* in whole display degrees. It is a difference,
+    so Celsius is F x 5/9 with no 32-degree shift."""
+    return round(delta_f) if fahrenheit else round(delta_f * 5 / 9)
+
+
+def offset_to_fahrenheit(value, fahrenheit):
+    """Whole Fahrenheit degrees to send for a displayed offset."""
+    return round(value) if fahrenheit else round(value * 9 / 5)
+
+
 def goal_schedule(state):
     """The API gives a weekday, not a calendar date: do not invent a date."""
     day = state.get('goalDay', '').removeprefix('cloud.smarthq.type.weekday.') if isinstance(state.get('goalDay'), str) else ''
@@ -165,6 +176,25 @@ def service_state_from_item(svc):
     if state_time is not None:
         full[STATE_TIME_KEY] = state_time.isoformat()
     return full
+
+
+def merge_service_states(services, service_id, fresh):
+    """Merge a fresh REST reading into the store's state for one service.
+
+    Keys the reading does not carry (metadata, values from earlier pushes)
+    are kept, but a reading without its own lastStateTime never inherits the
+    old one: pairing new timer seconds with an old time would misplace them.
+    Returns True when the stored state changed.
+    """
+    current = services.get(service_id)
+    merged = dict(current or {})
+    merged.update(fresh)
+    if STATE_TIME_KEY not in fresh:
+        merged.pop(STATE_TIME_KEY, None)
+    if merged == current:
+        return False
+    services[service_id] = merged
+    return True
 
 
 FEED_INTERVAL = timedelta(hours=24)

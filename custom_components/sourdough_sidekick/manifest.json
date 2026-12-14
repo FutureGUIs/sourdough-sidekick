@@ -15,5 +15,6 @@
   "loggers": [
     "custom_components.sourdough_sidekick"
   ],
-  "version": "1.9.0"
+  "single_config_entry": true,
+  "version": "1.9.1"
 }

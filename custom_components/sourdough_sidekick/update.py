@@ -2,25 +2,32 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timedelta
 
 from homeassistant.components.update import UpdateEntity, UpdateEntityFeature, UpdateDeviceClass
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.core import callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
+from .errors import SmartHQError
 from .const import DOMAIN
 from .dispatcher import SIGNAL_DEVICE_UPDATED
-from .sidekick import FIRMWARE, UPGRADE, is_sidekick, firmware_status, firmware_install_error
+from .entity import bucket as entry_bucket, device_info_for
+from .sidekick import (
+    FIRMWARE,
+    UPGRADE,
+    firmware_install_error,
+    firmware_status,
+    is_sidekick,
+    merge_service_states,
+    service_state_from_item,
+)
 
-SCAN_INTERVAL = timedelta(minutes=5)
 INSTALL_TIMEOUT = 35 * 60
 POLL_SECONDS = 10
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    bucket = hass.data[DOMAIN][entry.entry_id]
-    coordinator = bucket.get('coordinator')
+    coordinator = entry_bucket(hass, entry).get('coordinator')
     entities = []
     for device_id, payload in ((coordinator.data or {}) if coordinator else {}).items():
         item = payload.get('item') or {}
@@ -40,7 +47,9 @@ class SmartHQFirmwareUpdate(UpdateEntity):
 
     _attr_has_entity_name = True
     _attr_device_class = UpdateDeviceClass.FIRMWARE
-    _attr_should_poll = True
+    # State arrives through the shared 10-minute refresh and WebSocket
+    # pushes; the entity fetches on its own only while an install runs.
+    _attr_should_poll = False
     _attr_release_url = 'https://www.sourdoughsidekick.com/pages/support'
     _attr_auto_update = False
 
@@ -55,7 +64,7 @@ class SmartHQFirmwareUpdate(UpdateEntity):
 
     @property
     def _bucket(self):
-        return self.hass.data[DOMAIN][self._entry.entry_id]
+        return entry_bucket(self.hass, self._entry)
 
     def _state(self):
         state = dict(self._service.get('state') or {})
@@ -106,7 +115,7 @@ class SmartHQFirmwareUpdate(UpdateEntity):
 
     @property
     def device_info(self):
-        return {'identifiers': {(DOMAIN, self._device_id)}}
+        return device_info_for(self.hass, self._entry, self._device_id)
 
     async def async_added_to_hass(self):
         self.async_on_remove(async_dispatcher_connect(
@@ -125,17 +134,14 @@ class SmartHQFirmwareUpdate(UpdateEntity):
         if service is None:
             raise HomeAssistantError('Firmware service is no longer present on this device.')
         self._item, self._service = item, service
-        # Publish the authoritative REST snapshot so other Sidekick entities
-        # also see current state. WebSocket updates continue between polls.
-        payload = self._bucket.setdefault('store', {}).setdefault(self._device_id, {})
+        # Share the fresh REST reading with the other Sidekick entities. Merge
+        # rather than replace, so timer anchors and pushed values survive.
+        payload = self._bucket.get('store', {}).setdefault(self._device_id, {})
         services = payload.setdefault('snapshot', {}).setdefault('services', {})
         for svc in item.get('services', []):
             sid = svc.get('serviceId') or svc.get('id')
             if sid:
-                services[sid] = {
-                    **(svc.get('state') or {}),
-                    **{k: svc[k] for k in ('serviceType', 'domainType', 'serviceDeviceType', 'config') if k in svc},
-                }
+                merge_service_states(services, sid, service_state_from_item(svc))
         if item.get('presence'):
             payload['presence'] = {'presence': item['presence']}
         async_dispatcher_send(self.hass, SIGNAL_DEVICE_UPDATED.format(device_id=self._device_id))
@@ -169,7 +175,7 @@ class SmartHQFirmwareUpdate(UpdateEntity):
                 await asyncio.sleep(POLL_SECONDS)
                 try:
                     await self.async_update()
-                except Exception:
+                except (SmartHQError, HomeAssistantError):
                     # The device may briefly disappear while rebooting.
                     # Never repeat the install command on a reconnect.
                     continue

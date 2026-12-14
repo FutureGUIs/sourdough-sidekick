@@ -21,6 +21,7 @@ def load(name):
     return module
 
 helpers = load('sidekick')
+errors = load('errors')
 
 class Features(IntFlag):
     INSTALL = 1
@@ -272,8 +273,9 @@ class TestFirmwareEntity(unittest.IsolatedAsyncioTestCase):
         if item is None: item, _ = fixture()
         service = item['services'][0]
         api = types.SimpleNamespace(async_get_device_item=AsyncMock(return_value=item), async_send_command=AsyncMock(return_value={'success': True}))
-        hass = types.SimpleNamespace(data={'sourdough_sidekick': {'entry': {'api': api, 'store': {}}}})
-        entity = update.SmartHQFirmwareUpdate(hass, types.SimpleNamespace(entry_id='entry'), 'device', item, service)
+        hass = types.SimpleNamespace(data={})
+        entry = types.SimpleNamespace(entry_id='entry', runtime_data={'api': api, 'store': {}})
+        entity = update.SmartHQFirmwareUpdate(hass, entry, 'device', item, service)
         return entity, api
 
     async def test_versions_and_features(self):
@@ -310,7 +312,7 @@ class TestFirmwareEntity(unittest.IsolatedAsyncioTestCase):
 
     async def test_transient_disconnect_does_not_resend_install(self):
         entity, api = self.make_entity()
-        api.async_get_device_item.side_effect = [fixture()[0], OSError('reboot'), fixture(status='idle', current='P050')[0]]
+        api.async_get_device_item.side_effect = [fixture()[0], errors.SmartHQError('reboot'), fixture(status='idle', current='P050')[0]]
         with patch.object(update.asyncio, 'sleep', new=AsyncMock()): await entity.async_install()
         api.async_send_command.assert_awaited_once()
 
