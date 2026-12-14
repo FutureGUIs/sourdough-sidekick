@@ -51,6 +51,6 @@ python -m unittest discover -s tests -v
 
 Based on GE Appliances' SmartHQ integration at commit `6e52439b1366a4edb77118ae446c11bf6e0570d3`: https://github.com/geappliances/geappliances-smarthq-integration
 
-The upstream BSD-3-Clause license and README are preserved as LICENSE and UPSTREAM_README.md. This package is not an official GE release. Brand artwork comes from the logo assets on https://www.sourdoughsidekick.com/, resized without redrawing.
+The upstream BSD-3-Clause license is preserved in LICENSE. This package is not an official GE release. Brand artwork comes from the logo assets on https://www.sourdoughsidekick.com/, resized without redrawing.
 
 API references: https://docs.smarthq.com/data-model/devices/sourdough-starter/ and https://docs.smarthq.com/data-model/services/cloud.smarthq.service.firmware.v1/
