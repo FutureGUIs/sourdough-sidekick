@@ -22,17 +22,6 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
-# (HTTP method, body field) combinations tried for a setting update.
-_SETTING_ATTEMPTS: tuple[tuple[str, str], ...] = (
-    ("PUT", "current"),
-    ("PATCH", "current"),
-    ("PUT", "ruleEnabled"),
-    ("PATCH", "ruleEnabled"),
-    ("PATCH", "enabled"),
-    ("PATCH", "value"),
-)
-
-
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30)
 
 
@@ -58,8 +47,6 @@ class SmartHQApi:
         self.hass = hass
         self.entry = entry
         self._oauth: config_entry_oauth2_flow.OAuth2Session | None = None
-        # Which body field the settings endpoint accepted (see async_set_setting).
-        self._setting_attempt: tuple[str, str] | None = None
 
     async def async_get_websocket_endpoint(self) -> str:
         """Return a per-user WebSocket URL (contains access_token)."""
@@ -335,32 +322,14 @@ class SmartHQApi:
     async def async_set_setting(self, device_id: str, rule_id: str, enabled: bool) -> None:
         """Turn a boolean SmartHQ setting (notification rule) on or off.
 
-        SmartHQ does not document the update body, so the method and field
-        are tried in turn on the setting's own URL only; the first accepted
-        combination is reused. Only "wrong method" (405) and "wrong body"
-        (400) move on to the next attempt; any other error is final.
-        Raises SmartHQError when the setting could not be changed.
+        PUT {"kind": "device#setting", "ruleEnabled": ...} is the body the
+        settings schema accepts. As of December 2026 the SmartHQ cloud answers
+        it with HTTP 500 (also reported against GE's own integration), so this
+        raises SmartHQError until SmartHQ fixes the server.
         """
         url = DEVICE_SETTING_DETAIL_URL.format(device_id=device_id, rule_id=rule_id)
-        attempts = list(_SETTING_ATTEMPTS)
-        if self._setting_attempt in attempts:
-            attempts.remove(self._setting_attempt)
-            attempts.insert(0, self._setting_attempt)
-
-        last_err: SmartHQError | None = None
-        for method, field in attempts:
-            try:
-                await self._request_json(method, url, json={"kind": "device#setting", field: enabled})
-            except SmartHQError as err:
-                if err.status not in (400, 405):
-                    raise
-                last_err = err
-                _LOGGER.debug("[API] Setting update %s/%s not accepted (HTTP %s)", method, field, err.status)
-                continue
-            self._setting_attempt = (method, field)
-            _LOGGER.debug("[API] Setting %s set to %s via %s/%s", rule_id, enabled, method, field)
-            return
-        raise last_err or SmartHQError("SmartHQ did not accept the setting change")
+        await self._request_json("PUT", url, json={"kind": "device#setting", "ruleEnabled": enabled})
+        _LOGGER.debug("[API] Setting %s set to %s", rule_id, enabled)
 
 
     async def async_get_device_item(self, device_id: str) -> dict:

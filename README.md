@@ -19,7 +19,7 @@ Monitor your Sourdough Sidekick and manage supported settings through the SmartH
 - Live cloud updates and local Sourdough Sidekick icons for light/dark mode.
 - Optional cream/brown theme and notification blueprint.
 
-Sound, brightness, and firmware installation have been confirmed on the owner's Sidekick. Actual services and commands depend on device firmware and SmartHQ API support. Starting a feeding cycle or changing the feeding mode still happens on the appliance.
+Sound, brightness, and firmware installation have been confirmed on the owner's Sidekick. Notification settings (the *… notification* switches) show their current state, but the SmartHQ cloud currently rejects changes to them with a server error, which GE's own integration also reports. Change them in the SmartHQ app for now; the switches will work once SmartHQ fixes this. Actual services and commands depend on device firmware and SmartHQ API support. Starting a feeding cycle or changing the feeding mode still happens on the appliance.
 
 ## Install with HACS
 
@@ -97,7 +97,7 @@ python -m unittest discover -s tests -v
 python -m compileall -q custom_components/sourdough_sidekick
 ```
 
-There are 74 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
+There are 73 portable tests. The firmware tests use mocked Home Assistant framework objects and mocked cloud transport; they do not install firmware. The GitHub workflow runs these tests, HACS validation, and hassfest. Portable tests do not replace a full Home Assistant runtime test.
 
 Read the [changelog](CHANGELOG.md) for version history.
 
