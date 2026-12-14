@@ -3,14 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, List
-
+from typing import Any, Dict
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import Platform
-import voluptuous as vol
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers import config_validation as cv
 
 from .const import DOMAIN
@@ -19,7 +14,7 @@ from .sidekick import STATE_TIME_KEY, is_sidekick, service_state_from_item
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = ["update", "sensor", "number", "switch", "binary_sensor", "select", "button", "climate", "water_heater", "light", "text"]
+PLATFORMS = ["update", "sensor", "switch", "binary_sensor", "select"]
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -56,33 +51,9 @@ async def _ws_close(ws) -> None:
         return
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Register integration-wide actions once (not per config entry)."""
-
-    async def _async_set_cavity_light_mode(call):
-        """Set cavity light brightness mode."""
-        device_id = call.data["device_id"]
-        service_id = call.data["service_id"]
-        mode = call.data["mode"]
-        for bucket in (hass.data.get(DOMAIN) or {}).values():
-            if not isinstance(bucket, dict) or device_id not in (bucket.get("store") or {}):
-                continue
-            client = bucket.get("client") or bucket.get("ws")
-            if client:
-                await client.async_set_mode(device_id, service_id, mode)
-                return
-        raise HomeAssistantError(f"Unknown or disconnected device {device_id[:8]}")
-
-    hass.services.async_register(
-        DOMAIN,
-        "set_cavity_light_mode",
-        _async_set_cavity_light_mode,
-        schema=vol.Schema({
-            vol.Required("device_id"): cv.string,
-            vol.Required("service_id"): cv.string,
-            vol.Required("mode"): cv.string,
-        }),
-    )
+    """Set up the integration."""
     return True
+
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """SmartHQ: One-time bootstrap + WebSocket real-time updates."""
@@ -128,7 +99,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             sid = str(svc.get("serviceId") or "")
             stype = str(svc.get("serviceType") or "")
             dtype = str(svc.get("domainType") or "")
-            state = svc.get("state") or {}
             
             if sid:
                 # Same structure as ws_client.py, plus lastStateTime for timers.
@@ -275,33 +245,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _LOGGER.debug("[INIT] Loading platforms: %s", PLATFORMS)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _LOGGER.debug("[INIT] Platforms loaded successfully")
-
-    # Reload this entry only when its user-facing options actually change.
-    #
-    # Update listeners fire on ANY config-entry update, including when HA's
-    # OAuth2Session persists a freshly refreshed access token into entry.data
-    # (~hourly). Reloading on those token refreshes tore down and rebuilt every
-    # platform, briefly marking all entities `unavailable`. Capture the current
-    # options in a closure and skip the reload when they're unchanged (i.e. the
-    # update was a silent token refresh, not an options edit). The closure is
-    # scoped to this async_setup_entry call, so after a reload the new setup
-    # naturally starts with fresh options — no stale state possible.
-    _last_options: dict = dict(entry.options)
-
-    async def _async_options_updated(
-        hass: HomeAssistant, entry: ConfigEntry
-    ) -> None:
-        nonlocal _last_options
-        if dict(entry.options) == _last_options:
-            _LOGGER.debug(
-                "SmartHQ entry updated without an options change "
-                "(likely a token refresh); skipping reload"
-            )
-            return
-        _last_options = dict(entry.options)
-        await hass.config_entries.async_reload(entry.entry_id)
-
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     _LOGGER.debug("SmartHQ setup complete (devices=%d)", len(store))
     return True

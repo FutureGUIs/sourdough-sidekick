@@ -1,14 +1,23 @@
 # Changelog
 
-## 1.8.1
+## 1.9.0
 
-Follow-up sweep for the same kinds of issues raised in the default-repository review.
+**Sourdough Sidekick only.** The integration now supports only the Sourdough Sidekick; other SmartHQ appliances on the account are ignored and get no devices or entities. It also includes the follow-up sweep for the same kinds of issues raised in the default-repository review.
+
+### Scope
+
+- Removed all code for other SmartHQ appliances (ovens, ranges, smokers, refrigerators, laundry, dishwashers, water heaters, thermostats, lights and so on): the `number`, `button`, `climate`, `water_heater`, `light` and `text` platforms, their commands and service mappings. The Sidekick's own entities and their IDs are unchanged.
+- Removed the `set_cavity_light_mode` action (ovens only).
+- Removed the **Configure** options (alternative temperature units), which no entity used.
+- The Assist / LLM tools describe and control only the Sidekick (its selects and switches). The cooking-appliance confirmation step, which could never apply to a Sidekick, was removed; sensitive domains are still always refused.
+- Removed the dashboard generator (`tools/make_dashboard.py`) and its dashboard images (`www/sourdough_sidekick`). The theme and notification blueprint remain.
+
+### Review follow-ups
 
 - **Diagnostics instead of debug actions.** Removed the `dump`, `diagnose`, `alert_snapshot`, `enable_debug_alerts` and `disable_debug_alerts` actions, which wrote the full device store (including account, adapter and gateway IDs) to warning-level logs and to notifications, and two of which did nothing. Use **Download diagnostics** on the integration instead; identifiers are redacted.
 - **Repair issue instead of a notification** when the live SmartHQ connection keeps failing. It shows the error type only and is removed automatically when the connection recovers.
 - **Uses Home Assistant's shared HTTP session** for the WebSocket instead of creating its own, and runs the connection as a Home Assistant background task so it stops cleanly.
 - **Quieter logs:** routine messages (connections, subscriptions, commands) are now debug level.
-- The remaining `set_cavity_light_mode` action is registered once at startup with a validated schema, and reports an error for unknown devices instead of only logging it.
 - Fixed the WebSocket client using a separate state store when the device list was empty at startup.
 
 ## 1.8.0

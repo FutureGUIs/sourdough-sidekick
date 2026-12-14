@@ -16,16 +16,6 @@
       "reauth_successful": "Re-authentication was successful."
     }
   },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Sourdough Sidekick options",
-        "data": {
-          "show_alt_temperature_units": "Show alternative temperature units"
-        }
-      }
-    }
-  },
   "entity": {
     "sensor": {
       "ambient_temperature": {

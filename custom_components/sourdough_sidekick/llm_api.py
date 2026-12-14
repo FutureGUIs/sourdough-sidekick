@@ -1,28 +1,23 @@
-"""SmartHQ LLM API and tools.
+"""Sourdough Sidekick LLM API and tools.
 
-Registers a custom Home Assistant LLM API (``llm.API``) that exposes
-appliance-domain tools to conversation agents. The goal is NOT to duplicate the
-built-in Assist API (which already controls generic HA entities) but to give the
-LLM structured, appliance-aware capabilities:
+Registers a custom Home Assistant LLM API (``llm.API``) that gives conversation
+agents structured access to the Sourdough Sidekick:
 
-- ``sourdough_sidekick_list_appliances``    : enumerate SmartHQ appliances (read-only)
+- ``sourdough_sidekick_list_appliances``    : list the Sidekicks on the account (read-only)
 - ``sourdough_sidekick_get_appliance_status``: detailed, structured status (read-only)
-- ``sourdough_sidekick_control_appliance``  : control a SmartHQ HA entity (gated control)
+- ``sourdough_sidekick_control_appliance``  : change a Sidekick setting (gated control)
 
-Control is performed through the appliance's already-registered Home Assistant
-entities (``select``/``switch``/``number``/``button``/``light``) by calling the
-standard HA services. This reuses the integration's verified per-service
-command routing instead of issuing low-level cloud commands directly.
+Control goes through the Sidekick's own Home Assistant ``select`` and ``switch``
+entities by calling the standard HA services, so it reuses the integration's
+command routing instead of issuing cloud commands directly.
 
-All control actions pass through :mod:`.llm_security` for defense-in-depth:
-sensitive domains are refused and safety-sensitive (cooking) appliances require
-an explicit one-time confirmation token before they execute.
+All control actions pass through :mod:`.llm_security`: sensitive entity domains
+are always refused.
 """
 from __future__ import annotations
 
 import logging
 from typing import Any
-from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant
@@ -30,11 +25,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er, 
 from homeassistant.util.json import JsonObjectType
 
 from .const import DOMAIN, LLM_API_ID, LLM_API_NAME
-from .llm_security import (
-    get_confirmation_store,
-    is_dangerous_target,
-    is_entity_blocked,
-)
+from .llm_security import is_entity_blocked
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -125,7 +116,7 @@ def _summarize_services(device: dict[str, Any]) -> list[dict[str, Any]]:
 # Domains that can be controlled through standard HA services. climate /
 # water_heater are intentionally left to the built-in Assist API, which already
 # handles their richer service schemas.
-_CONTROLLABLE_DOMAINS = {"select", "switch", "light", "number", "button"}
+_CONTROLLABLE_DOMAINS = {"select", "switch"}
 
 
 def _appliance_entities(hass: HomeAssistant, device_id: str) -> list[dict[str, Any]]:
@@ -180,7 +171,7 @@ def _build_service_call(
             )
         data["option"] = match or value
         return "select", "select_option", data, None
-    if domain in ("switch", "light"):
+    if domain == "switch":
         if sval.lower() in ("on", "true", "1"):
             return domain, "turn_on", data, None
         if sval.lower() in ("off", "false", "0"):
@@ -189,17 +180,6 @@ def _build_service_call(
             f"For {domain} entities, value must be 'on' or 'off'.",
             {},
         )
-    if domain == "number":
-        try:
-            data["value"] = float(value)
-        except (TypeError, ValueError):
-            return None, None, None, (
-                f"For number entities, value must be numeric (got '{value}').",
-                {},
-            )
-        return "number", "set_value", data, None
-    if domain == "button":
-        return "button", "press", data, None
     return None, None, None, (
         f"Controlling '{domain}' entities is not supported by this tool.",
         {},
@@ -207,12 +187,12 @@ def _build_service_call(
 
 
 class _GetAppliancesTool(llm.Tool):
-    """List all SmartHQ appliances known to Home Assistant."""
+    """List the Sourdough Sidekicks known to Home Assistant."""
 
     name = "sourdough_sidekick_list_appliances"
     description = (
-        "List the GE Appliances (SmartHQ) connected to this home, with their "
-        "name, model, type and whether they are currently online. Read-only."
+        "List the Sourdough Sidekick starters connected to this home, with "
+        "their name, model and whether they are currently online. Read-only."
     )
     parameters = vol.Schema({})
 
@@ -236,12 +216,12 @@ class _GetAppliancesTool(llm.Tool):
 
 
 class _GetApplianceStatusTool(llm.Tool):
-    """Return detailed structured status for a single SmartHQ appliance."""
+    """Return detailed structured status for one Sourdough Sidekick."""
 
     name = "sourdough_sidekick_get_appliance_status"
     description = (
-        "Get the detailed current status of one GE Appliances (SmartHQ) "
-        "appliance. Returns its controllable Home Assistant 'entities' "
+        "Get the detailed current status of one Sourdough Sidekick "
+        "(starter status, mode, goal, feeding timing). Returns its controllable Home Assistant 'entities' "
         "(each with entity_id, domain, current state and, for selects, the "
         "valid 'options'), plus lower-level 'services'. Use the entity_id and "
         "options from here when calling sourdough_sidekick_control_appliance. Use the "
@@ -286,34 +266,26 @@ class _GetApplianceStatusTool(llm.Tool):
 
 
 class _ControlApplianceTool(llm.Tool):
-    """Control a SmartHQ appliance via its HA entities (gated control)."""
+    """Change a Sourdough Sidekick setting via its HA entities (gated control)."""
 
     name = "sourdough_sidekick_control_appliance"
     description = (
-        "Control a GE Appliances (SmartHQ) appliance by setting one of its Home "
+        "Change a Sourdough Sidekick setting by setting one of its Home "
         "Assistant entities. First call sourdough_sidekick_get_appliance_status to obtain a "
         "valid entity_id and, for selects, the list of valid 'options'. Provide "
-        "the entity_id and the target value: a select option name, 'on'/'off' "
-        "for a switch or light, or a number for a number entity (button entities "
-        "ignore the value). Safety-sensitive appliances (ovens, cooktops, "
-        "smokers, etc.) require a confirmation token: call once without "
-        "'confirm_token', then call again with the returned token."
+        "the entity_id and the target value: a select option name, or "
+        "'on'/'off' for a switch."
     )
     parameters = vol.Schema(
         {
             vol.Required(
                 "entity_id",
-                description="The SmartHQ entity_id to control (from status).",
+                description="The Sidekick entity_id to control (from status).",
             ): str,
             vol.Required(
                 "value",
-                description="Target value: a select option, 'on'/'off', or a number.",
+                description="Target value: a select option or 'on'/'off'.",
             ): vol.Any(str, int, float),
-            vol.Optional(
-                "confirm_token",
-                description="Confirmation token returned by a prior call, for "
-                "safety-sensitive appliances.",
-            ): str,
         }
     )
 
@@ -323,12 +295,10 @@ class _ControlApplianceTool(llm.Tool):
         args = tool_input.tool_args
         entity_id = (args.get("entity_id") or "").strip()
         value = args.get("value")
-        confirm_token = args.get("confirm_token")
         _LOGGER.debug(
-            "[LLM_TOOL] sourdough_sidekick_control_appliance called entity=%s value=%r has_token=%s",
+            "[LLM_TOOL] sourdough_sidekick_control_appliance called entity=%s value=%r",
             entity_id,
             value,
-            bool(confirm_token),
         )
 
         ent_reg = er.async_get(hass)
@@ -336,7 +306,7 @@ class _ControlApplianceTool(llm.Tool):
         if entry is None or entry.platform != DOMAIN:
             return {
                 "success": False,
-                "error": f"'{entity_id}' is not a SmartHQ entity.",
+                "error": f"'{entity_id}' is not a Sourdough Sidekick entity.",
             }
         if is_entity_blocked(entity_id):
             return {
@@ -352,32 +322,6 @@ class _ControlApplianceTool(llm.Tool):
             }
 
         state = hass.states.get(entity_id)
-        friendly = (state.name if state else None) or entry.name or entity_id
-
-        # Resolve the owning device name for the safety check.
-        dev_name = ""
-        if entry.device_id:
-            dev_reg = dr.async_get(hass)
-            device = dev_reg.async_get(entry.device_id)
-            if device is not None:
-                dev_name = device.name_by_user or device.name or ""
-
-        # Defense-in-depth: safety-sensitive appliances require confirmation.
-        if is_dangerous_target(friendly, dev_name, entity_id):
-            store = get_confirmation_store(hass, DOMAIN)
-            if not confirm_token or not store.consume(confirm_token):
-                token = uuid4().hex
-                summary = f"set {friendly} to {value}"
-                store.issue(token, summary)
-                return {
-                    "success": False,
-                    "needs_confirmation": True,
-                    "confirm_token": token,
-                    "message": (
-                        f"This will {summary}. This is a safety-sensitive "
-                        "appliance. Re-call with this confirm_token to proceed."
-                    ),
-                }
 
         svc_domain, service, data, error_info = _build_service_call(
             domain, entity_id, value, state
@@ -417,9 +361,9 @@ class _ControlApplianceTool(llm.Tool):
 
 
 _API_PROMPT = (
-    "You control Sourdough Sidekick and other SmartHQ appliances with these "
-    "tools. Use sourdough_sidekick_list_appliances and "
-    "sourdough_sidekick_get_appliance_status to discover appliances and their "
+    "You control the Sourdough Sidekick sourdough starter with these tools. "
+    "Use sourdough_sidekick_list_appliances and "
+    "sourdough_sidekick_get_appliance_status to find the Sidekick and its "
     "controllable entities before changing anything. To change something, "
     "call sourdough_sidekick_control_appliance with the entity_id and the "
     "target value taken from the status output (for selects, the value must "
@@ -431,7 +375,7 @@ _API_PROMPT = (
 
 
 class SmartHQLLMAPI(llm.API):
-    """Custom LLM API exposing SmartHQ appliance tools."""
+    """Custom LLM API exposing Sourdough Sidekick tools."""
 
     def __init__(self, hass: HomeAssistant) -> None:
         super().__init__(hass=hass, id=LLM_API_ID, name=LLM_API_NAME)
